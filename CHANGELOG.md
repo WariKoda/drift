@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
 ### Security
 
 - a transfer over FTP or FTPS that was cut short on the way is no longer taken as

@@ -43,7 +43,7 @@ CLI entry points live in `cmd/`: default `drift` (`--dashboard`, `--no-dashboard
 
 ### Application boundaries
 
-Screens handle interaction and rendering only. Building diff sessions lives in `internal/app` (`app.Load`), which returns them sorted as a directory tree for the grouped file list; every refresh and every completed sync rebuilds the comparison through `app.Load`, keeping the scope options. The rebuild takes over the diff view's connection (`diffview.Model.Release`) when it is healthy and no command still uses it; otherwise the view closes it and `app.Load` connects again. Executing uploads, downloads, and deletes lives in `internal/sync` (`sync.Run`). Neither package imports Bubble Tea or `internal/tui`: they return values and errors, and screens wrap each call in a `tea.Cmd` that turns the result into a typed message. Progress and cancellation cross that boundary as `*progress.Tracker` (`internal/progress`). Do not add `remote.Connect`, path mapping, or transfer loops to a screen package.
+Screens handle interaction and rendering only. Building diff sessions lives in `internal/app` (`app.Load`), which returns them sorted as a directory tree for the grouped file list; every refresh and every completed sync rebuilds the comparison through `app.Load`, keeping the scope options. The rebuild takes over the diff view's connection (`diffview.Model.Release`) when it is healthy and no command still uses it; otherwise the view closes it and `app.Load` connects again. Executing uploads, downloads, and deletes lives in `internal/sync` (`sync.Run`), which runs as many items at once as the connection reports through `MaxParallel` — 16 over SFTP, one over FTP — and starts no further item after a cancellation, a connection failure, or a certificate failure. Neither package imports Bubble Tea or `internal/tui`: they return values and errors, and screens wrap each call in a `tea.Cmd` that turns the result into a typed message. Progress and cancellation cross that boundary as `*progress.Tracker` (`internal/progress`). Do not add `remote.Connect`, path mapping, or transfer loops to a screen package.
 
 `internal/architecture/architecture_test.go` enforces these import and call boundaries over production Go files. Browser connection/listing, host tests, and diff image loading use `app.BrowseRemote`, `app.TestHost`, and `app.LoadImagePair`, not direct screen connections.
 
@@ -102,7 +102,7 @@ config.Mapping       // {Local, Remote} path pair — local relative to project 
 tlstrust.Manager     // session + persistent FTPS certificate trust, plus the session's SSH host keys; owned by tui.App
 ssh.HostKeyChallenge // {Address, Key} of an SSH host that known_hosts does not list
 fs.Root              // project-confined local Open, Stat, ReadFile, Remove, WriteAtomic
-remote.Client        // Stat, ReadDir, Open, ReadFile, Upload, Walk, DeleteFile, Done, Err, Close
+remote.Client        // Stat, ReadDir, Open, ReadFile, Upload, Walk, DeleteFile, MaxParallel, Done, Err, Close
 fs.Listing           // one directory of a remote walk: entries plus whether they can replace a Stat (Exact) and prove absence (Complete)
 diff.Session         // {LocalPath, RemotePath, Result *DiffResult, Err, Loaded}
 diff.DiffResult      // comparison output; HasDiff() reports whether files differ

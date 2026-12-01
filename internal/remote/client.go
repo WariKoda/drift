@@ -42,6 +42,10 @@ type Client interface {
 	// one goroutine.
 	Walk(root string, visit func(level []fs.Listing) (next []string, err error), activity func() error) error
 	DeleteFile(path string) error
+	// MaxParallel reports how many transfers and deletes this connection
+	// runs at once without one waiting for the other. It is 1 for a
+	// connection that handles one operation at a time.
+	MaxParallel() int
 	// Done closes when the connection is closed or its keep-alive monitor fails.
 	Done() <-chan struct{}
 	// Err returns the terminal monitor error; normal Close leaves it nil.

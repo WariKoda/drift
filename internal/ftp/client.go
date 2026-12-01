@@ -631,6 +631,10 @@ func listLevel(workers []*Client, dirs []string, root, exact bool, activity func
 	return listings, firstErr
 }
 
+// MaxParallel is 1: an FTP control connection handles one command, and one
+// data transfer, at a time.
+func (c *Client) MaxParallel() int { return 1 }
+
 // DeleteFile removes a file on the remote host.
 func (c *Client) DeleteFile(remotePath string) (err error) {
 	if err = checkPath(remotePath); err != nil {

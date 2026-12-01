@@ -375,6 +375,7 @@ type Client interface {
     Upload(remotePath string, src io.Reader) error
     Walk(root string, visit func(level []fs.Listing) (next []string, err error), activity func() error) error
     DeleteFile(path string) error
+    MaxParallel() int
     Done() <-chan struct{}
     Err() error
     Close() error

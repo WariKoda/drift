@@ -1,0 +1,239 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/WariKoda/drift/internal/ftptest"
+	"github.com/WariKoda/drift/internal/progress"
+	"github.com/WariKoda/drift/internal/remote"
+	"github.com/WariKoda/drift/internal/sshtest"
+)
+
+// observedClient passes every call to a real connection and records how the
+// uploads overlap and in which order they start.
+type observedClient struct {
+	remote.Client
+	// started runs at the start of every upload with its number, from 1.
+	started func(n int)
+
+	mu     sync.Mutex
+	active int
+	peak   int
+	order  []string
+}
+
+func (c *observedClient) Upload(remotePath string, src io.Reader) error {
+	c.mu.Lock()
+	c.active++
+	c.peak = max(c.peak, c.active)
+	c.order = append(c.order, remotePath)
+	n := len(c.order)
+	c.mu.Unlock()
+	if c.started != nil {
+		c.started(n)
+	}
+	// Long enough for the other workers to start theirs.
+	time.Sleep(2 * time.Millisecond)
+	err := c.Client.Upload(remotePath, src)
+	c.mu.Lock()
+	c.active--
+	c.mu.Unlock()
+	return err
+}
+
+func sftpRun(t *testing.T) (*observedClient, string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	remoteDir := t.TempDir()
+	return &observedClient{Client: perfConnect(t, sshtest.Start(t, remoteDir))}, remoteDir
+}
+
+// Over SFTP the files of a sync share the connection. Each waits several
+// round trips, so running them one after the other left the link idle.
+func TestRunTransfersSeveralFilesAtOnce(t *testing.T) {
+	conn, remoteDir := sftpRun(t)
+	root, items := perfUploads(t, remoteDir, 60, 512)
+	tracker := progress.NewTracker("Syncing files…")
+
+	result := Run(context.Background(), conn, root, items, tracker)
+
+	if result.Err != nil || len(result.Failures) != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	want := make([]int, len(items))
+	for i := range want {
+		want[i] = i
+	}
+	if !slices.Equal(result.Completed, want) {
+		t.Fatalf("completed = %v, want every item in ascending order", result.Completed)
+	}
+	for _, item := range items {
+		local, err := os.ReadFile(item.LocalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if remote, err := os.ReadFile(item.RemotePath); err != nil || string(remote) != string(local) {
+			t.Fatalf("%s: %v, content differs", item.RemotePath, err)
+		}
+	}
+	if conn.peak < 2 || conn.peak > conn.MaxParallel() {
+		t.Fatalf("at most %d uploads ran at once, want several and no more than %d", conn.peak, conn.MaxParallel())
+	}
+	if p, _ := tracker.Snapshot(); p.Done != len(items) {
+		t.Fatalf("progress done = %d, want %d", p.Done, len(items))
+	}
+}
+
+func TestRunReportsParallelFailuresInItemOrder(t *testing.T) {
+	conn, remoteDir := sftpRun(t)
+	root, items := perfUploads(t, remoteDir, 40, 64)
+	var missing []int
+	for i := range items {
+		if i%7 == 3 {
+			if err := os.Remove(items[i].LocalPath); err != nil {
+				t.Fatal(err)
+			}
+			missing = append(missing, i)
+		}
+	}
+
+	result := Run(context.Background(), conn, root, items, nil)
+
+	if result.Err != nil || len(result.Completed) != len(items)-len(missing) || !slices.IsSorted(result.Completed) {
+		t.Fatalf("completed = %v, error %v", result.Completed, result.Err)
+	}
+	if len(result.Failures) != len(missing) {
+		t.Fatalf("failures = %+v, want %d", result.Failures, len(missing))
+	}
+	for n, index := range missing {
+		if failure := result.Failures[n]; failure.Operation != "upload" || failure.Path != items[index].LocalPath {
+			t.Fatalf("failure %d = %+v, want the upload of %s", n, failure, items[index].LocalPath)
+		}
+		if slices.Contains(result.Completed, index) {
+			t.Fatalf("item %d failed and is reported as completed", index)
+		}
+	}
+}
+
+// After a cancellation no further item starts. What was running ends on its
+// own, and the result names exactly the files that reached the server.
+func TestRunStartsNothingAfterCancellation(t *testing.T) {
+	conn, remoteDir := sftpRun(t)
+	root, items := perfUploads(t, remoteDir, 120, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const stopAt = 20
+	conn.started = func(n int) {
+		if n == stopAt {
+			cancel()
+		}
+	}
+
+	result := Run(ctx, conn, root, items, nil)
+
+	if !errors.Is(result.Err, context.Canceled) || len(result.Failures) != 0 {
+		t.Fatalf("result = %+v, want a cancellation without failures", result)
+	}
+	if started := len(conn.order); started < stopAt || started > stopAt+conn.MaxParallel() {
+		t.Fatalf("%d uploads started, want %d plus at most the ones already claimed", started, stopAt)
+	}
+	if len(result.Completed) == 0 || len(result.Completed) > len(conn.order) || !slices.IsSorted(result.Completed) {
+		t.Fatalf("completed = %v with %d uploads started", result.Completed, len(conn.order))
+	}
+	for i, item := range items {
+		_, err := os.Stat(item.RemotePath)
+		if exists := err == nil; exists != slices.Contains(result.Completed, i) {
+			t.Fatalf("item %d: on the server = %v, which the list of completed items contradicts", i, exists)
+		}
+	}
+}
+
+// lostClient is a connection that fails while uploads run on it. Each upload
+// reports its start, waits for release and then fails.
+type lostClient struct {
+	remote.Client
+	started func()
+	lost    chan struct{} // closed when the connection has failed
+	release chan struct{} // closed when the uploads may return
+}
+
+func (c *lostClient) Err() error {
+	select {
+	case <-c.lost:
+		return errors.New("connection lost")
+	default:
+		return c.Client.Err()
+	}
+}
+
+func (c *lostClient) Upload(string, io.Reader) error {
+	c.started()
+	<-c.release
+	return io.ErrUnexpectedEOF
+}
+
+// A lost connection interrupts every transfer that runs on it, and the diff
+// view cancels the sync before they return. Each of them must appear as a
+// failure with an unknown outcome, in item order, and nothing further starts.
+func TestRunReportsEveryTransferALostConnectionInterrupted(t *testing.T) {
+	real, remoteDir := sftpRun(t)
+	conn := &lostClient{Client: real.Client, lost: make(chan struct{}), release: make(chan struct{})}
+	root, items := perfUploads(t, remoteDir, 40, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inFlight := conn.MaxParallel()
+	var started sync.WaitGroup
+	started.Add(inFlight)
+	conn.started = started.Done
+	go func() {
+		started.Wait()
+		close(conn.lost)
+		cancel()
+		close(conn.release)
+	}()
+
+	result := Run(ctx, conn, root, items, nil)
+
+	if len(result.Completed) != 0 || len(result.Failures) != inFlight || !errors.Is(result.Err, context.Canceled) {
+		t.Fatalf("result = %d completed, %d failures, error %v; want %d failures after a cancellation", len(result.Completed), len(result.Failures), result.Err, inFlight)
+	}
+	for i, failure := range result.Failures {
+		if failure.Path != items[i].LocalPath || !strings.Contains(failure.Err.Error(), "outcome unknown") {
+			t.Fatalf("failure %d = %+v, want item %d with an unknown outcome", i, failure, i)
+		}
+	}
+}
+
+// An FTP connection handles one transfer at a time, so its items keep their
+// order and never overlap.
+func TestRunKeepsItemOrderOnAConnectionForOneTransfer(t *testing.T) {
+	server := ftptest.Start(t, 1)
+	conn := &observedClient{Client: connect(t, server.Host(t))}
+	root, items := perfUploads(t, "/site", 25, 64)
+
+	result := Run(context.Background(), conn, root, items, nil)
+
+	if result.Err != nil || len(result.Completed) != len(items) {
+		t.Fatalf("result = %+v", result)
+	}
+	if conn.peak != 1 {
+		t.Fatalf("%d uploads overlapped on an FTP connection", conn.peak)
+	}
+	for i, item := range items {
+		if conn.order[i] != item.RemotePath {
+			t.Fatalf("upload %d was %s, want %s", i, conn.order[i], item.RemotePath)
+		}
+	}
+	if content, ok := server.File(filepath.ToSlash(items[len(items)-1].RemotePath)); !ok || len(content) != 64 {
+		t.Fatalf("last file on the server = %d bytes, %v", len(content), ok)
+	}
+}

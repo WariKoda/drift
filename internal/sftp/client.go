@@ -405,6 +405,14 @@ func (c *Client) DeleteFile(remotePath string) error {
 	return c.sftp.Remove(remotePath)
 }
 
+// maxParallel is how many files a sync transfers at once. Every transfer is
+// a handful of requests that each wait a round trip, and the requests of
+// different files share the connection.
+const maxParallel = 16
+
+// MaxParallel reports how many transfers the connection runs at once.
+func (c *Client) MaxParallel() int { return maxParallel }
+
 // maxWalkRequests is how many directories of a level are listed at once. The
 // requests share the connection, so each one only adds a round trip in flight.
 const maxWalkRequests = 16

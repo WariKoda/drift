@@ -29,6 +29,10 @@ All notable changes to this project will be documented in this file.
   FTP servers with MLSD save the same request per file
 - over FTP a scan logs in further connections only when a folder has several
   subfolders; a single folder is scanned over the connection that is already open
+- a sync over SFTP transfers up to 16 files at once instead of one after the other:
+  200 small uploads took 2.0 s instead of 21.6 s at 20 ms per round trip. After a
+  cancellation or a lost connection no further file starts; files already in
+  transfer end on their own. FTP still transfers one file at a time
 
 ## [0.3.1] - 2026-12-01
 

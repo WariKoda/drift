@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/WariKoda/drift/internal/config"
 	"github.com/WariKoda/drift/internal/diff"
@@ -30,9 +29,9 @@ const (
 	// with 48. Each worker can hold both sides of a 2 MiB text file, so the cap
 	// also bounds memory.
 	maxDiffLoadWorkers = 24
-	// maxFTPDiffLoadWorkers caps concurrency for FTP, where every worker beyond
-	// the first opens its own connection. Connection setup is expensive and
-	// servers commonly limit concurrent logins, so this stays low.
+	// maxFTPDiffLoadWorkers caps concurrency for FTP, where the client spreads
+	// the workers over its pool of connections. More workers than the pool
+	// has connections would only wait.
 	maxFTPDiffLoadWorkers = 4
 )
 
@@ -54,16 +53,16 @@ type diffLoadItem struct {
 	RemoteMissing bool
 }
 
-// compareFunc receives a job index plus the connection that worker should use.
+// compareFunc receives a job index plus the connection the comparison uses.
 type compareFunc func(idx int, conn remote.Client)
 
 // forEachCompare runs fn for every index in jobs across a bounded worker pool.
-// The first worker uses conn. SFTP workers share it; every further FTP worker
-// opens its own connection. A refused extra login lowers parallelism, but a
-// terminal failure on any established connection fails the comparison. fn must
-// only write to data owned by its idx, making the pool race-free without
-// locking. prog may be nil.
-func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, jobs []int, prog *progress.Tracker, trust *tlstrust.Manager, required *tlstrust.Challenge, fn compareFunc) error {
+// All workers share conn: an SFTP client pipelines their requests over one
+// connection, and an FTP client spreads them over its pool of connections. A
+// terminal failure of the connection fails the comparison. fn must only write
+// to data owned by its idx, making the pool race-free without locking. prog
+// may be nil.
+func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, jobs []int, prog *progress.Tracker, fn compareFunc) error {
 	var activity *loadActivity
 	if tracked, ok := conn.(*loadClient); ok {
 		activity = tracked.activity
@@ -96,67 +95,23 @@ func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, j
 		defer failureMu.Unlock()
 		return failure != nil
 	}
-	work := func(workerConn remote.Client) {
-		for idx := range jobCh {
-			recordFailure(conn.Err())
-			recordFailure(workerConn.Err())
-			if ctx.Err() != nil || hasFailure() {
-				continue // drain jobs so the producer can always finish
-			}
-			fn(idx, workerConn)
-			if activity != nil {
-				activity.touch()
-			}
-			recordFailure(workerConn.Err())
-			if prog != nil {
-				prog.Inc()
-			}
-		}
-		recordFailure(workerConn.Err())
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		work(conn)
-	}()
-
-	for i := 1; i < workerCount; i++ {
+	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !isFTPProtocol(host.Protocol) {
-				work(conn)
-				return
-			}
-			recordFailure(conn.Err())
-			if ctx.Err() != nil || hasFailure() {
-				return
-			}
-			connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			extraConn, err := remote.Connect(connectCtx, host, trust, required)
-			if err != nil {
-				var verificationErr *tlstrust.VerificationError
-				if errors.As(err, &verificationErr) {
-					recordFailure(err)
+			for idx := range jobCh {
+				recordFailure(conn.Err())
+				if ctx.Err() != nil || hasFailure() {
+					continue // drain jobs so the producer can always finish
 				}
-				log.Debug("extra diff worker connect failed, reducing parallelism",
-					"host", host.Name, "hostname", host.Hostname, "err", err)
-				return
-			}
-			// Cancellation must also interrupt an extra worker's active I/O;
-			// closing only the model's primary connection cannot release it.
-			stopClose := context.AfterFunc(ctx, func() { _ = extraConn.Close() })
-			defer func() {
-				stopClose()
-				_ = extraConn.Close()
-				recordFailure(extraConn.Err())
-			}()
-			if activity != nil {
-				work(&loadClient{Client: extraConn, activity: activity})
-			} else {
-				work(extraConn)
+				fn(idx, conn)
+				if activity != nil {
+					activity.touch()
+				}
+				recordFailure(conn.Err())
+				if prog != nil {
+					prog.Inc()
+				}
 			}
 		}()
 	}
@@ -179,7 +134,7 @@ func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, j
 	return context.Cause(ctx)
 }
 
-func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, trust *tlstrust.Manager, required *tlstrust.Challenge, base *baseline) ([]diff.Session, error) {
+func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, base *baseline) ([]diff.Session, error) {
 	results := make([]*diff.Session, len(items))
 	var jobs []int
 	for i, item := range items {
@@ -203,7 +158,7 @@ func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn re
 	}
 
 	prog.Set("Comparing files…", 0, len(jobs), len(jobs) == 0)
-	securityErr := forEachCompare(ctx, host, conn, jobs, prog, trust, required, func(idx int, workerConn remote.Client) {
+	securityErr := forEachCompare(ctx, host, conn, jobs, prog, func(idx int, workerConn remote.Client) {
 		item := items[idx]
 		var activity func() error
 		if tracked, ok := workerConn.(*loadClient); ok {

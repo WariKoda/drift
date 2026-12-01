@@ -224,7 +224,7 @@ func TestLoadIdleClosesPrimaryAndExtraComparisons(t *testing.T) {
 	conn := &loadClient{Client: primary, activity: a}
 	done := make(chan error, 1)
 	go func() {
-		done <- forEachCompare(a.ctx, host, conn, []int{0, 1}, progress.NewTracker("Connecting…"), nil, nil, func(_ int, worker remote.Client) {
+		done <- forEachCompare(a.ctx, host, conn, []int{0, 1}, progress.NewTracker("Connecting…"), func(_ int, worker remote.Client) {
 			_, _ = worker.ReadFile("/file")
 		})
 	}()

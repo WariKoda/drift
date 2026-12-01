@@ -38,8 +38,8 @@ func TestWalkListsEveryDirectoryOnce(t *testing.T) {
 			if lists := server.CommandCount("LIST"); lists != 1+12+60 {
 				t.Fatalf("server answered %d listings, want %d", lists, 1+12+60)
 			}
-			if logins := server.AcceptedSessions(); logins != min(sessions, maxWalkWorkers) {
-				t.Fatalf("walk used %d connections, want %d", logins, min(sessions, maxWalkWorkers))
+			if logins := server.AcceptedSessions(); logins != min(sessions, maxConnections) {
+				t.Fatalf("walk used %d connections, want %d", logins, min(sessions, maxConnections))
 			}
 		})
 	}

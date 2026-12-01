@@ -39,6 +39,11 @@ func (c *Client) Close() error {
 
 func (c *Client) terminate(err error) {
 	c.closeOnce.Do(func() {
+		// Leave the pool first, and before taking the own lock: the pool's
+		// lock is never taken while holding a connection's.
+		if c.parent != nil {
+			c.parent.dropExtra(c)
+		}
 		c.lifeMu.Lock()
 		c.closed = true
 		c.err = err
@@ -49,6 +54,9 @@ func (c *Client) terminate(err error) {
 		children := make([]*Client, 0, len(c.children))
 		for child := range c.children {
 			children = append(children, child)
+		}
+		if c.idleTimer != nil {
+			c.idleTimer.Stop()
 		}
 		close(c.done)
 		c.lifeMu.Unlock()
@@ -113,6 +121,8 @@ func (c *Client) releaseOperation() {
 	close(c.opReleased)
 	c.opReleased = make(chan struct{})
 	c.lifeMu.Unlock()
+	// After lifeMu: the pool's lock is never taken while holding a member's.
+	c.pool().notifyReleased()
 }
 
 func (c *Client) endOperation(err error) {
@@ -125,9 +135,18 @@ func (c *Client) endOperation(err error) {
 		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
 		(errors.As(err, &replyErr) && replyErr.Code == 421)) {
 		c.terminate(err)
+		// An operation that lost its connection has an unknown outcome,
+		// whichever connection of the pool carried it. The session ends, as
+		// it does when the first connection fails.
+		if c.parent != nil {
+			c.parent.terminate(fmt.Errorf("extra FTP connection lost during an operation: %w", err))
+		}
 	}
 	c.lastActivity = time.Now()
 	c.releaseOperation()
+	if c.parent != nil {
+		c.closeWhenIdle()
+	}
 }
 
 func (c *Client) monitor(interval, timeout time.Duration) {

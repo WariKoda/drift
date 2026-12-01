@@ -213,27 +213,52 @@ func TestRunReportsEveryTransferALostConnectionInterrupted(t *testing.T) {
 	}
 }
 
-// An FTP connection handles one transfer at a time, so its items keep their
-// order and never overlap.
-func TestRunKeepsItemOrderOnAConnectionForOneTransfer(t *testing.T) {
-	server := ftptest.Start(t, 1)
-	conn := &observedClient{Client: connect(t, server.Host(t))}
-	root, items := perfUploads(t, "/site", 25, 64)
+// oneAtATime is a connection that reports room for a single transfer.
+type oneAtATime struct{ *observedClient }
 
-	result := Run(context.Background(), conn, root, items, nil)
+func (oneAtATime) MaxParallel() int { return 1 }
+
+// A connection that handles one transfer at a time gets its items in order,
+// one after the other, exactly as before transfers ran in parallel.
+func TestRunKeepsItemOrderOnAConnectionForOneTransfer(t *testing.T) {
+	observed, remoteDir := sftpRun(t)
+	root, items := perfUploads(t, remoteDir, 25, 64)
+
+	result := Run(context.Background(), oneAtATime{observed}, root, items, nil)
 
 	if result.Err != nil || len(result.Completed) != len(items) {
 		t.Fatalf("result = %+v", result)
 	}
-	if conn.peak != 1 {
-		t.Fatalf("%d uploads overlapped on an FTP connection", conn.peak)
+	if observed.peak != 1 {
+		t.Fatalf("%d uploads overlapped on a connection for one transfer", observed.peak)
 	}
 	for i, item := range items {
-		if conn.order[i] != item.RemotePath {
-			t.Fatalf("upload %d was %s, want %s", i, conn.order[i], item.RemotePath)
+		if observed.order[i] != item.RemotePath {
+			t.Fatalf("upload %d was %s, want %s", i, observed.order[i], item.RemotePath)
 		}
 	}
-	if content, ok := server.File(filepath.ToSlash(items[len(items)-1].RemotePath)); !ok || len(content) != 64 {
-		t.Fatalf("last file on the server = %d bytes, %v", len(content), ok)
+}
+
+// An FTP client spreads its transfers over a small pool of connections.
+func TestRunTransfersOverTheFTPPool(t *testing.T) {
+	server := ftptest.Start(t, 16)
+	conn := &observedClient{Client: connect(t, server.Host(t))}
+	root, items := perfUploads(t, "/site", 40, 64)
+
+	result := Run(context.Background(), conn, root, items, nil)
+
+	if result.Err != nil || len(result.Failures) != 0 || len(result.Completed) != len(items) {
+		t.Fatalf("result = %+v", result)
+	}
+	if conn.peak < 2 || conn.peak > conn.MaxParallel() {
+		t.Fatalf("at most %d uploads ran at once, want several and no more than %d", conn.peak, conn.MaxParallel())
+	}
+	for _, item := range items {
+		if content, ok := server.File(filepath.ToSlash(item.RemotePath)); !ok || len(content) != 64 {
+			t.Fatalf("%s on the server = %d bytes, %v", item.RemotePath, len(content), ok)
+		}
+	}
+	if logins := server.AcceptedSessions(); logins < 2 || logins > conn.MaxParallel() {
+		t.Fatalf("server saw %d logins, want several and no more than %d", logins, conn.MaxParallel())
 	}
 }

@@ -356,18 +356,21 @@ func TestWalkClientsUseKeepAliveAndCloseWithParent(t *testing.T) {
 	c := s.connect(t, testIdleInterval, testProbeTimeout)
 	result := make(chan error, 1)
 	go func() { result <- walkFiles(c, "/", func(string) error { return nil }) }()
-	// The root is listed alone. The second level starts only after the
-	// further connections are logged in.
-	s.waitCommand(t, "MLSD")
-	s.waitCommand(t, "MLSD")
-	c.lifeMu.Lock()
-	children := make([]*Client, 0, len(c.children))
-	for child := range c.children {
-		children = append(children, child)
-	}
-	c.lifeMu.Unlock()
-	if len(children) != maxWalkWorkers-1 {
-		t.Fatalf("walk created %d extra clients", len(children))
+	// The root is listed over the first connection. The four directories
+	// below it are listed at once, which logs in three further connections.
+	var children []*Client
+	deadline := time.Now().Add(3 * time.Second)
+	for len(children) != maxConnections-1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("walk logged in %d extra connections, want %d", len(children), maxConnections-1)
+		}
+		time.Sleep(5 * time.Millisecond)
+		c.lifeMu.Lock()
+		children = children[:0]
+		for child := range c.children {
+			children = append(children, child)
+		}
+		c.lifeMu.Unlock()
 	}
 	for _, child := range children {
 		select {
@@ -385,10 +388,13 @@ func TestWalkClientsUseKeepAliveAndCloseWithParent(t *testing.T) {
 	}
 }
 
-func TestWalkFilesReportsIdleWorkerProbeFailure(t *testing.T) {
+// An extra connection whose keep-alive fails while it runs no operation took
+// nothing with it. The pool drops it and goes on; only a connection lost
+// during an operation ends the session.
+func TestIdleExtraConnectionWithFailedProbeIsDropped(t *testing.T) {
 	s := startKeepAliveServer(t, keepAliveServerOptions{noop: "500 NOOP refused", listings: wideListings()})
-	// Disable only the parent's monitor. Direct worker Connect calls resolve
-	// the host's one-second interval through the public configuration API.
+	// Disable only the first connection's monitor. The extra connections
+	// resolve the host's one-second interval through the public configuration.
 	c := s.connect(t, 0, testProbeTimeout)
 	seconds := 1
 	c.Host.KeepAliveInterval = &seconds
@@ -409,29 +415,42 @@ func TestWalkFilesReportsIdleWorkerProbeFailure(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("walker did not reach callback")
 	}
-	s.waitCommand(t, "NOOP")
 	c.lifeMu.Lock()
 	children := make([]*Client, 0, len(c.children))
 	for child := range c.children {
 		children = append(children, child)
 	}
 	c.lifeMu.Unlock()
+	if len(children) == 0 {
+		t.Fatal("walk of four directories used no extra connection")
+	}
+	s.waitCommand(t, "NOOP")
 	for _, child := range children {
 		select {
 		case <-child.Done():
 		case <-time.After(3 * time.Second):
-			t.Fatal("idle worker did not terminate on failed probe")
+			t.Fatal("idle extra connection did not end on its failed probe")
+		}
+		if child.Err() == nil {
+			t.Fatal("failed probe ended the extra connection without an error")
 		}
 	}
 	releaseOnce.Do(func() { close(release) })
-	if err := waitFTPResult(t, result); err == nil || !strings.Contains(err.Error(), "NOOP") {
-		t.Fatalf("walker did not surface worker probe error: %v", err)
+	if err := waitFTPResult(t, result); err != nil {
+		t.Fatalf("a failed idle connection broke the walk: %v", err)
 	}
+	c.lifeMu.Lock()
 	for _, child := range children {
-		closeFTPClient(t, child)
+		if _, kept := c.children[child]; kept {
+			t.Error("pool kept a connection that has ended")
+		}
 	}
+	c.lifeMu.Unlock()
 	if c.Err() != nil {
-		t.Fatalf("worker failure incorrectly marked parent transport dead: %v", c.Err())
+		t.Fatalf("a failed idle connection ended the session: %v", c.Err())
+	}
+	if _, err := c.Stat("/file"); err != nil {
+		t.Fatalf("pool is unusable after dropping idle connections: %v", err)
 	}
 }
 

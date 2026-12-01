@@ -20,7 +20,6 @@ import (
 
 	"github.com/WariKoda/drift/internal/config"
 	"github.com/WariKoda/drift/internal/fs"
-	"github.com/WariKoda/drift/internal/log"
 	"github.com/WariKoda/drift/internal/tlstrust"
 )
 
@@ -34,22 +33,35 @@ type Client struct {
 	// opMu protects the library connection and lastActivity. lifeMu never
 	// waits for opMu, so shutdown can interrupt a blocked command or stream.
 	lastActivity time.Time
-	// dirs holds the directories this connection has created or uploaded
-	// into. Without it every upload sends one MKD per path component.
-	dirs        map[string]struct{}
-	lifeMu      sync.Mutex
-	closed      bool
-	err         error
-	done        chan struct{}
-	monitorDone chan struct{}
-	opReleased  chan struct{}
-	lifeCtx     context.Context
-	cancel      context.CancelFunc
-	transports  map[*trackedConn]struct{}
-	children    map[*Client]struct{}
-	control     net.Conn
-	closeOnce   sync.Once
-	dialWG      sync.WaitGroup
+	lifeMu       sync.Mutex
+	closed       bool
+	err          error
+	done         chan struct{}
+	monitorDone  chan struct{}
+	opReleased   chan struct{}
+	lifeCtx      context.Context
+	cancel       context.CancelFunc
+	transports   map[*trackedConn]struct{}
+	children     map[*Client]struct{}
+	control      net.Conn
+	closeOnce    sync.Once
+	dialWG       sync.WaitGroup
+
+	// A Client is a small pool: the connection Connect made plus extra ones
+	// it logs in when several operations run at once; see pool.go. parent is
+	// set on an extra connection and nil on the pool itself. The fields
+	// below it belong to the pool and are guarded by lifeMu, dirs by dirMu.
+	parent        *Client
+	idleTimer     *time.Timer   // extra connection: closes it when unused
+	idleAfter     time.Duration // how long an extra connection may stay unused
+	poolReleased  chan struct{} // closed and replaced when a connection becomes free
+	connecting    int           // extra connections being logged in
+	waiting       int           // operations waiting for a free connection
+	growthRefused bool          // the server refused a further login
+	dirMu         sync.Mutex
+	// dirs holds the directories an upload over this pool has created or
+	// used. Without it every upload sends one MKD per path component.
+	dirs map[string]struct{}
 }
 
 // Connect dials an FTP server and logs in.
@@ -82,6 +94,7 @@ func connect(ctx context.Context, host config.Host, policy tlstrust.Policy, inte
 	c := &Client{
 		Host: host, policy: policy, lifeCtx: lifeCtx, cancel: cancel,
 		done: make(chan struct{}), monitorDone: make(chan struct{}), opReleased: make(chan struct{}),
+		poolReleased: make(chan struct{}), idleAfter: extraIdleTimeout,
 		transports: make(map[*trackedConn]struct{}), children: make(map[*Client]struct{}),
 	}
 	// The setup context also interrupts greeting, TLS and login I/O. It is
@@ -170,11 +183,16 @@ func (c *Client) Stat(remotePath string) (info os.FileInfo, err error) {
 	if err = checkPath(remotePath); err != nil {
 		return nil, err
 	}
-	if err = c.beginOperation(); err != nil {
+	conn, err := c.acquire()
+	if err != nil {
 		return nil, err
 	}
-	defer func() { c.endOperation(err) }()
+	defer func() { conn.endOperation(err) }()
+	return conn.stat(remotePath)
+}
 
+// stat requires opMu.
+func (c *Client) stat(remotePath string) (os.FileInfo, error) {
 	entry, entryErr := c.conn.GetEntry(remotePath)
 	if entryErr == nil {
 		return &ftpFileInfo{
@@ -274,15 +292,16 @@ func (c *Client) listDir(remotePath string, classify bool) (entries []*fs.FileEn
 	if err = checkPath(remotePath); err != nil {
 		return nil, err
 	}
-	if err = c.beginOperation(); err != nil {
+	conn, err := c.acquire()
+	if err != nil {
 		return nil, err
 	}
-	defer func() { c.endOperation(err) }()
+	defer func() { conn.endOperation(err) }()
 
-	items, err := c.conn.List(remotePath)
+	items, err := conn.conn.List(remotePath)
 	if err != nil {
 		if classify {
-			err = c.classifyMissing(remotePath, err)
+			err = conn.classifyMissing(remotePath, err)
 		}
 		return nil, err
 	}
@@ -320,17 +339,18 @@ func (c *Client) Open(remotePath string) (io.ReadCloser, error) {
 	if err := checkPath(remotePath); err != nil {
 		return nil, err
 	}
-	if err := c.beginOperation(); err != nil {
+	conn, err := c.acquire()
+	if err != nil {
 		return nil, err
 	}
-	r, err := c.conn.Retr(remotePath)
+	r, err := conn.conn.Retr(remotePath)
 	if err != nil {
-		c.endOperation(err)
+		conn.endOperation(err)
 		return nil, fmt.Errorf("retr %s: %w", remotePath, err)
 	}
 	return &lockedReadCloser{
 		ReadCloser: r,
-		unlock:     c.endOperation,
+		unlock:     conn.endOperation,
 	}, nil
 }
 
@@ -355,13 +375,18 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 	if err = checkPath(remotePath); err != nil {
 		return err
 	}
-	if err = c.beginOperation(); err != nil {
+	conn, err := c.acquire()
+	if err != nil {
 		return err
 	}
-	defer func() { c.endOperation(err) }()
+	defer func() { conn.endOperation(err) }()
+	return conn.upload(remotePath, src)
+}
 
+// upload requires opMu.
+func (c *Client) upload(remotePath string, src io.Reader) error {
 	dir := path.Dir(remotePath)
-	_, known := c.dirs[dir]
+	known := c.pool().knownDir(dir)
 	if !known {
 		c.ensureDir(dir)
 	}
@@ -385,7 +410,7 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 		// The server answered and refused before it took any content: the
 		// directory may have been removed after this connection saw it.
 		// Forget every directory, since an ancestor may be gone as well.
-		c.dirs = nil
+		c.pool().forgetDirs()
 		c.ensureDir(dir)
 		err = c.conn.Stor(stagePath, source)
 	}
@@ -402,7 +427,7 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 	// The upload proves that dir and everything above it exist. MKD alone
 	// cannot: it fails for an existing directory and for a forbidden one.
 	for current := dir; ; current = path.Dir(current) {
-		c.rememberDir(current)
+		c.pool().rememberDir(current)
 		if parent := path.Dir(current); parent == current {
 			break
 		}
@@ -446,70 +471,42 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// rememberDir requires opMu.
+func (c *Client) knownDir(dir string) bool {
+	c.dirMu.Lock()
+	defer c.dirMu.Unlock()
+	_, known := c.dirs[dir]
+	return known
+}
+
 func (c *Client) rememberDir(dir string) {
+	c.dirMu.Lock()
+	defer c.dirMu.Unlock()
 	if c.dirs == nil {
 		c.dirs = map[string]struct{}{}
 	}
 	c.dirs[dir] = struct{}{}
 }
 
-const maxWalkWorkers = 4
+func (c *Client) forgetDirs() {
+	c.dirMu.Lock()
+	defer c.dirMu.Unlock()
+	c.dirs = nil
+}
 
 // Walk lists root and the directories below it level by level; see
-// remote.Client. Every connection lists one directory at a time, so Walk logs
-// in further connections once a level holds more directories than it has
-// connections, and closes them again when it returns. A refused login lowers
-// the parallelism; a certificate or connection failure ends the walk.
-func (c *Client) Walk(root string, visit func([]fs.Listing) ([]string, error), activity func() error) (err error) {
+// remote.Client. The directories of a level are listed over the connections
+// of the pool, so a single directory needs no further login.
+func (c *Client) Walk(root string, visit func([]fs.Listing) ([]string, error), activity func() error) error {
 	if err := checkPath(root); err != nil {
 		return err
 	}
 	if err := c.connectionError(); err != nil {
 		return err
 	}
-	workers := []*Client{c}
-	defer func() {
-		for _, worker := range workers[1:] {
-			_ = worker.Close()
-			// Join the monitor before inspecting its final status. A probe
-			// can fail between the last listing and worker cleanup.
-			if err == nil {
-				err = worker.Err()
-			}
-			c.lifeMu.Lock()
-			delete(c.children, worker)
-			c.lifeMu.Unlock()
-		}
-	}()
 	// MLSD carries what MLST reports for a single path. A plain LIST does not.
 	exact := c.conn.IsTimePreciseInList()
-	refused := false
 	for level, first := []string{root}, true; len(level) > 0; first = false {
-		for !refused && len(workers) < min(maxWalkWorkers, len(level)) {
-			worker, err := c.connectWalkWorker(len(workers))
-			if err != nil {
-				return err
-			}
-			if worker == nil {
-				refused = true
-				break
-			}
-			workers = append(workers, worker)
-			if activity != nil {
-				if err := activity(); err != nil {
-					return err
-				}
-			}
-		}
-		listings, err := listLevel(workers, level, first, exact, activity)
-		if err == nil {
-			for _, worker := range workers {
-				if err = worker.connectionError(); err != nil {
-					break
-				}
-			}
-		}
+		listings, err := c.listLevel(level, first, exact, activity)
 		if err != nil {
 			return err
 		}
@@ -527,55 +524,12 @@ func (c *Client) Walk(root string, visit func([]fs.Listing) ([]string, error), a
 	return nil
 }
 
-// connectWalkWorker logs in a further connection and attaches it to c, so that
-// closing c closes it too. It returns nil without an error when the server
-// refuses the login, which only lowers the parallelism of the walk.
-func (c *Client) connectWalkWorker(connected int) (*Client, error) {
-	// Close also joins worker setups that have not yet produced a client to
-	// attach. Cancellation alone would only stop them later.
-	c.lifeMu.Lock()
-	if c.closed {
-		c.lifeMu.Unlock()
-		return nil, c.connectionError()
-	}
-	c.dialWG.Add(1)
-	c.lifeMu.Unlock()
-	defer c.dialWG.Done()
-
-	ctx, cancel := context.WithTimeout(c.lifeCtx, 30*time.Second)
-	worker, err := Connect(ctx, c.Host, c.policy)
-	cancel()
-	if err != nil {
-		var verificationErr *tlstrust.VerificationError
-		if errors.As(err, &verificationErr) {
-			return nil, fmt.Errorf("connect FTP walk worker: %w", err)
-		}
-		if terminalErr := c.connectionError(); terminalErr != nil {
-			return nil, terminalErr
-		}
-		log.Debug("FTP walk using fewer connections", "host", c.Host.Name, "workers", connected, "err", err)
-		return nil, nil
-	}
-	// Attach under the lifecycle lock so Close cannot miss a worker which
-	// finishes connecting concurrently with shutdown.
-	c.lifeMu.Lock()
-	closed := c.closed
-	if !closed {
-		c.children[worker] = struct{}{}
-	}
-	c.lifeMu.Unlock()
-	if closed {
-		_ = worker.Close()
-		return nil, c.connectionError()
-	}
-	return worker, nil
-}
-
-// listLevel lists every directory in dirs, one at a time per connection, and
-// keeps their order. A listing error on any directory is returned rather than
-// skipped: a transient LIST error — common on FTPS data connections — would
-// otherwise silently drop an entire subtree, so those files would never sync.
-func listLevel(workers []*Client, dirs []string, root, exact bool, activity func() error) ([]fs.Listing, error) {
+// listLevel lists every directory in dirs, as many at once as the pool has
+// connections, and keeps their order. A listing error on any directory is
+// returned rather than skipped: a transient LIST error — common on FTPS data
+// connections — would otherwise silently drop an entire subtree, so those
+// files would never sync.
+func (c *Client) listLevel(dirs []string, root, exact bool, activity func() error) ([]fs.Listing, error) {
 	listings := make([]fs.Listing, len(dirs))
 	var mu sync.Mutex
 	var firstErr error
@@ -593,7 +547,7 @@ func listLevel(workers []*Client, dirs []string, root, exact bool, activity func
 	}
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for _, worker := range workers[:min(len(workers), len(dirs))] {
+	for range min(maxConnections, len(dirs)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -609,7 +563,7 @@ func listLevel(workers []*Client, dirs []string, root, exact bool, activity func
 				}
 				// Only the root can be missing as a whole; every other
 				// directory comes from a listing made moments ago.
-				entries, err := worker.listDir(dirs[i], root)
+				entries, err := c.listDir(dirs[i], root)
 				if err != nil {
 					fail(fmt.Errorf("list %s: %w", dirs[i], err))
 					continue
@@ -631,20 +585,21 @@ func listLevel(workers []*Client, dirs []string, root, exact bool, activity func
 	return listings, firstErr
 }
 
-// MaxParallel is 1: an FTP control connection handles one command, and one
-// data transfer, at a time.
-func (c *Client) MaxParallel() int { return 1 }
+// MaxParallel is the size of the pool: each of its connections handles one
+// command, and one data transfer, at a time.
+func (c *Client) MaxParallel() int { return maxConnections }
 
 // DeleteFile removes a file on the remote host.
 func (c *Client) DeleteFile(remotePath string) (err error) {
 	if err = checkPath(remotePath); err != nil {
 		return err
 	}
-	if err = c.beginOperation(); err != nil {
+	conn, err := c.acquire()
+	if err != nil {
 		return err
 	}
-	defer func() { c.endOperation(err) }()
-	return c.conn.Delete(remotePath)
+	defer func() { conn.endOperation(err) }()
+	return conn.conn.Delete(remotePath)
 }
 
 // ensureDir creates the path components this connection does not know yet. It
@@ -669,11 +624,11 @@ func (c *Client) ensureDir(dir string) {
 		} else {
 			current = current + "/" + part
 		}
-		if _, known := c.dirs[current]; known {
+		if c.pool().knownDir(current) {
 			continue
 		}
 		if err := c.conn.MakeDir(current); err == nil {
-			c.rememberDir(current)
+			c.pool().rememberDir(current)
 		}
 	}
 }

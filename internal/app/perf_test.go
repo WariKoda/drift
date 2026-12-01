@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -116,13 +118,39 @@ func perfSFTP(tb testing.TB, tree perfTree) (server *sshtest.Server, local strin
 	return server, perfProject(tb, tree), trust
 }
 
-func perfFTP(tb testing.TB, tree perfTree) (server *ftptest.Server, local string) {
+// perfFTP serves the tree over FTP, or over FTPS with a certificate the
+// returned trust manager accepts for the session. The server offers MLSD, as
+// most servers in use do.
+func perfFTP(tb testing.TB, tree perfTree, secure bool) (server *ftptest.Server, local string, trust *tlstrust.Manager) {
 	tb.Helper()
 	// The test server counts every login against its limit for its whole life.
-	server = ftptest.Start(tb, 1<<20)
+	if secure {
+		tb.Setenv("XDG_CONFIG_HOME", tb.TempDir()) // persistent trust lives in the config dir
+		server = ftptest.StartTLS(tb, 1<<20)
+	} else {
+		server = ftptest.Start(tb, 1<<20)
+	}
+	server.EnableMLSD()
 	tree.each(func(relative, content string) { server.AddFile("/"+relative, content) })
-	return server, perfProject(tb, tree)
+	if secure {
+		trust = tlstrust.NewManager()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := remote.Connect(ctx, server.Host(tb), trust, nil)
+		var unknown *tlstrust.VerificationError
+		if !errors.As(err, &unknown) {
+			tb.Fatalf("connect to an untrusted FTPS server: %v, want a verification error", err)
+		}
+		trust.TrustSession(unknown.Challenge)
+	}
+	return server, perfProject(tb, tree), trust
 }
+
+// ftpProtocols names the two ways perfFTP serves a tree.
+var ftpProtocols = []struct {
+	name   string
+	secure bool
+}{{"ftp", false}, {"ftps", true}}
 
 func sumRequests(counts map[string]int) int {
 	total := 0
@@ -189,18 +217,21 @@ func BenchmarkLoad(b *testing.B) {
 				}
 				b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
 			})
-			b.Run(fmt.Sprintf("ftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
-				server, local := perfFTP(b, shape.tree)
-				server.SetLatency(latency)
-				b.ResetTimer()
-				for b.Loop() {
-					if sessions := perfLoad(b, server.Host(b), local, nil); sessions != 0 {
-						b.Fatalf("identical trees produced %d sessions", sessions)
+			for _, protocol := range ftpProtocols {
+				b.Run(fmt.Sprintf("%s/%s/rtt=%s", protocol.name, shape.name, latency), func(b *testing.B) {
+					server, local, trust := perfFTP(b, shape.tree, protocol.secure)
+					server.SetLatency(latency)
+					logins := server.AcceptedSessions()
+					b.ResetTimer()
+					for b.Loop() {
+						if sessions := perfLoad(b, server.Host(b), local, trust); sessions != 0 {
+							b.Fatalf("identical trees produced %d sessions", sessions)
+						}
 					}
-				}
-				b.ReportMetric(float64(server.AcceptedSessions())/float64(b.N), "logins/op")
-				b.ReportMetric(float64(server.CommandCount("LIST")+server.CommandCount("RETR"))/float64(b.N), "transfers/op")
-			})
+					b.ReportMetric(float64(server.AcceptedSessions()-logins)/float64(b.N), "logins/op")
+					b.ReportMetric(float64(server.CommandCount("MLSD")+server.CommandCount("RETR"))/float64(b.N), "transfers/op")
+				})
+			}
 		}
 	}
 }
@@ -360,11 +391,13 @@ func BenchmarkReload(b *testing.B) {
 			server.SetLatency(latency)
 			reload(b, server.Host(), local, trust, mode.keep)
 		})
-		b.Run("ftp/"+mode.name, func(b *testing.B) {
-			server, local := perfFTP(b, tree)
-			server.SetLatency(latency)
-			reload(b, server.Host(b), local, nil, mode.keep)
-		})
+		for _, protocol := range ftpProtocols {
+			b.Run(protocol.name+"/"+mode.name, func(b *testing.B) {
+				server, local, trust := perfFTP(b, tree, protocol.secure)
+				server.SetLatency(latency)
+				reload(b, server.Host(b), local, trust, mode.keep)
+			})
+		}
 	}
 }
 
@@ -408,37 +441,55 @@ func BenchmarkLoadIgnoredRemote(b *testing.B) {
 //	go test ./internal/app -run '^$' -bench BenchmarkLoadRemembered -benchtime=1x
 func BenchmarkLoadRemembered(b *testing.B) {
 	tree := perfTree{dirs: 40, filesPerDir: 10, fileSize: 8 * 1024}
+	// remembered compares once without measuring, so that every pair is
+	// known, and then measures the comparisons that follow.
+	remembered := func(b *testing.B, host config.Host, local string, trust *tlstrust.Manager, reset func()) {
+		cache := b.TempDir()
+		load := func() LoadResult {
+			tracker := progress.NewTracker("Connecting…")
+			loaded, err := Load(tracker.Context(), LoadRequest{
+				Host:        host,
+				Config:      &config.MergedConfig{ProjectRoot: local},
+				Local:       perfSelection(local),
+				Trust:       trust,
+				IdleTimeout: time.Minute,
+				BaselineDir: cache,
+			}, tracker)
+			if err != nil {
+				b.Fatalf("load: %v", err)
+			}
+			_ = loaded.Conn.Close()
+			_ = loaded.Root.Close()
+			return loaded
+		}
+		load()
+		reset()
+		b.ResetTimer()
+		for b.Loop() {
+			if loaded := load(); len(loaded.Sessions) != 0 || loaded.Scope.Remembered != tree.files() {
+				b.Fatalf("%d sessions, %d remembered", len(loaded.Sessions), loaded.Scope.Remembered)
+			}
+		}
+	}
 	for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
 		b.Run(fmt.Sprintf("sftp/small=400x8KiB/rtt=%s", latency), func(b *testing.B) {
 			server, local, trust := perfSFTP(b, tree)
 			server.SetLatency(latency)
-			cache := b.TempDir()
-			load := func() LoadResult {
-				tracker := progress.NewTracker("Connecting…")
-				loaded, err := Load(tracker.Context(), LoadRequest{
-					Host:        server.Host(),
-					Config:      &config.MergedConfig{ProjectRoot: local},
-					Local:       perfSelection(local),
-					Trust:       trust,
-					IdleTimeout: time.Minute,
-					BaselineDir: cache,
-				}, tracker)
-				if err != nil {
-					b.Fatalf("load: %v", err)
-				}
-				_ = loaded.Conn.Close()
-				_ = loaded.Root.Close()
-				return loaded
-			}
-			load() // the first comparison reads every file and is not measured
-			server.ResetRequests()
-			b.ResetTimer()
-			for b.Loop() {
-				if loaded := load(); len(loaded.Sessions) != 0 || loaded.Scope.Remembered != tree.files() {
-					b.Fatalf("%d sessions, %d remembered", len(loaded.Sessions), loaded.Scope.Remembered)
-				}
-			}
+			remembered(b, server.Host(), local, trust, server.ResetRequests)
 			b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
 		})
+		for _, protocol := range ftpProtocols {
+			b.Run(fmt.Sprintf("%s/small=400x8KiB/rtt=%s", protocol.name, latency), func(b *testing.B) {
+				server, local, trust := perfFTP(b, tree, protocol.secure)
+				server.SetLatency(latency)
+				var logins, listings, downloads int
+				remembered(b, server.Host(b), local, trust, func() {
+					logins, listings, downloads = server.AcceptedSessions(), server.CommandCount("MLSD"), server.CommandCount("RETR")
+				})
+				b.ReportMetric(float64(server.AcceptedSessions()-logins)/float64(b.N), "logins/op")
+				b.ReportMetric(float64(server.CommandCount("MLSD")-listings)/float64(b.N), "listings/op")
+				b.ReportMetric(float64(server.CommandCount("RETR")-downloads)/float64(b.N), "downloads/op")
+			})
+		}
 	}
 }

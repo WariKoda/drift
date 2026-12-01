@@ -29,7 +29,8 @@ import (
 
 // Server is a real FTP server covering the commands drift sends during a
 // comparison or sync: the login handshake, optional explicit TLS, SIZE,
-// LIST, RETR, STOR, rename and DELE. It serves at most maxSessions logins
+// LIST, RETR, STOR, rename and DELE. By default it offers no FEAT, like an old
+// server; EnableMLSD and SetModTime add what current servers provide. It serves at most maxSessions logins
 // and answers every further connection with 421, emulating a server that limits
 // sessions per user.
 type Server struct {
@@ -51,6 +52,7 @@ type Server struct {
 	freshData    int
 	latency      time.Duration // round trip for connections accepted from now on
 	modTimes     map[string]time.Time
+	facts        bool // MLSD and MLST, as most servers in use offer them
 	wg           sync.WaitGroup
 }
 
@@ -150,6 +152,43 @@ func (s *Server) delayed(conn net.Conn) net.Conn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return nettest.Delay(conn, s.latency)
+}
+
+// EnableMLSD makes the server offer MLSD, MLST and MDTM to connections that log
+// in afterwards. Listings then carry exact sizes and times, which is what
+// ProFTPD, Pure-FTPd and FileZilla Server provide. Files without a time of
+// their own report a fixed one.
+func (s *Server) EnableMLSD() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.facts = true
+}
+
+// fact formats the MLSx facts of one entry. It requires mu.
+func (s *Server) fact(remotePath string, size int, dir bool) string {
+	modTime, timed := s.modTimes[remotePath]
+	if !timed {
+		modTime = defaultModTime
+	}
+	stamp := modTime.UTC().Format("20060102150405")
+	if dir {
+		return "type=dir;modify=" + stamp + ";"
+	}
+	return fmt.Sprintf("type=file;size=%d;modify=%s;", size, stamp)
+}
+
+// isDir reports whether a stored file lies below remotePath. It requires mu.
+func (s *Server) isDir(remotePath string) bool {
+	if remotePath == "/" || remotePath == "." {
+		return true
+	}
+	prefix := strings.TrimSuffix(remotePath, "/") + "/"
+	for name := range s.files {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultModTime is what MDTM reports for a file without a time of its own.
@@ -450,18 +489,42 @@ func (s *Server) serve(conn net.Conn) {
 			err = reply("230 logged in")
 		case "FEAT":
 			s.mu.Lock()
-			timed := s.modTimes != nil
+			timed, facts := s.modTimes != nil, s.facts
 			s.mu.Unlock()
-			if timed {
+			switch {
+			case facts:
+				err = reply("211-Features:\r\n MDTM\r\n MLST type*;size*;modify*;\r\n211 End")
+			case timed:
 				err = reply("211-Features:\r\n MDTM\r\n211 End")
-			} else {
+			default:
 				err = reply("500 features unavailable")
+			}
+		case "MLST":
+			target := path.Clean(argument)
+			s.mu.Lock()
+			content, isFile := s.files[target]
+			known := s.facts && (isFile || s.isDir(target))
+			facts := s.fact(target, len(content), !isFile)
+			enabled := s.facts
+			s.mu.Unlock()
+			switch {
+			case !enabled:
+				err = reply("502 command not implemented")
+			case !known:
+				err = reply("550 path not found")
+			default:
+				err = reply("250-File details\r\n %s %s\r\n250 End", facts, target)
 			}
 		case "MDTM":
 			s.mu.Lock()
 			_, exists := s.files[path.Clean(argument)]
 			modTime, timed := s.modTimes[path.Clean(argument)]
+			offered := s.modTimes != nil || s.facts
 			s.mu.Unlock()
+			if !offered {
+				err = reply("502 command not implemented")
+				break
+			}
 			if !exists {
 				err = reply("550 file not found")
 				break
@@ -500,9 +563,16 @@ func (s *Server) serve(conn net.Conn) {
 				err = reply("229 Entering Extended Passive Mode (|||%d|)",
 					dataListener.Addr().(*net.TCPAddr).Port)
 			}
-		case "LIST", "RETR":
+		case "LIST", "RETR", "MLSD":
+			s.mu.Lock()
+			facts := s.facts
+			s.mu.Unlock()
+			if command == "MLSD" && !facts {
+				err = reply("502 command not implemented")
+				break
+			}
 			content, ok := s.File(argument)
-			if command == "LIST" {
+			if command != "RETR" {
 				dir := path.Clean(argument)
 				prefix := strings.TrimSuffix(dir, "/") + "/"
 				entries := make(map[string]string)
@@ -514,9 +584,12 @@ func (s *Server) serve(conn net.Conn) {
 					}
 					ok = true
 					base, _, isDir := strings.Cut(strings.TrimPrefix(name, prefix), "/")
-					if isDir {
+					switch {
+					case command == "MLSD":
+						entries[base] = s.fact(prefix+base, len(data), isDir) + " " + base + "\r\n"
+					case isDir:
 						entries[base] = fmt.Sprintf("drwxr-xr-x 1 drift drift 0 Jan 01 2025 %s\r\n", base)
-					} else {
+					default:
 						entries[base] = fmt.Sprintf("-rw-r--r-- 1 drift drift %d Jan 01 2025 %s\r\n", len(data), base)
 					}
 				}

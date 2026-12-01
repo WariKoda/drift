@@ -8,11 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/WariKoda/drift/internal/ftptest"
 	"github.com/WariKoda/drift/internal/remote"
-	"github.com/WariKoda/drift/internal/tlstrust"
 )
 
 // An FTP data connection carries no marker for the end of a file, and Go's
@@ -20,38 +17,10 @@ import (
 // alert. These tests play the server side of a transfer that was cut on the
 // way: half the content, and still the answer that the transfer is complete.
 
-// connectFTP connects to a fresh FTP server, or to an FTPS server whose
-// certificate is trusted for the session.
-func connectFTP(t *testing.T, secure bool) (*ftptest.Server, remote.Client) {
-	t.Helper()
-	if !secure {
-		server := ftptest.Start(t, 1)
-		return server, connect(t, server.Host(t))
-	}
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // persistent trust lives in the config dir
-	// The untrusted attempt counts against the server's limit too.
-	server := ftptest.StartTLS(t, 2)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	trust := tlstrust.NewManager()
-	_, err := remote.Connect(ctx, server.Host(t), trust, nil)
-	var unknown *tlstrust.VerificationError
-	if !errors.As(err, &unknown) {
-		t.Fatalf("connect to an untrusted FTPS server: %v, want a verification error", err)
-	}
-	trust.TrustSession(unknown.Challenge)
-	conn, err := remote.Connect(ctx, server.Host(t), trust, nil)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return server, conn
-}
-
 func TestRunRejectsADownloadCutShort(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ftp", true: "ftps"}[secure], func(t *testing.T) {
-			server, conn := connectFTP(t, secure)
+			server, conn := perfConnectFTP(t, secure, 0)
 			content := strings.Repeat("remote content\n", 100)
 			server.AddFile("/file.txt", content)
 			server.SetSendData(func(data net.Conn, sent string) error {
@@ -86,7 +55,7 @@ func TestRunRejectsADownloadCutShort(t *testing.T) {
 func TestRunRejectsAnUploadTheServerStoredShort(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ftp", true: "ftps"}[secure], func(t *testing.T) {
-			server, conn := connectFTP(t, secure)
+			server, conn := perfConnectFTP(t, secure, 0)
 			server.AddFile("/site/file.txt", "deployed version")
 			server.SetStoreData(func(received string) string { return received[:len(received)/2] })
 			dir, root := openRoot(t)

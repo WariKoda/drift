@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,6 +55,38 @@ func perfConnect(tb testing.TB, server *sshtest.Server) remote.Client {
 	}
 	tb.Cleanup(func() { _ = conn.Close() })
 	return conn
+}
+
+// perfConnectFTP connects to a fresh FTP server, or to an FTPS server whose
+// certificate is trusted for the session. The latency is set before the
+// connection, so that it also slows down the control connection.
+func perfConnectFTP(tb testing.TB, secure bool, latency time.Duration) (*ftptest.Server, remote.Client) {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var server *ftptest.Server
+	var trust *tlstrust.Manager
+	if secure {
+		tb.Setenv("XDG_CONFIG_HOME", tb.TempDir()) // persistent trust lives in the config dir
+		server = ftptest.StartTLS(tb, 8)
+		server.SetLatency(latency)
+		trust = tlstrust.NewManager()
+		_, err := remote.Connect(ctx, server.Host(tb), trust, nil)
+		var unknown *tlstrust.VerificationError
+		if !errors.As(err, &unknown) {
+			tb.Fatalf("connect to an untrusted FTPS server: %v, want a verification error", err)
+		}
+		trust.TrustSession(unknown.Challenge)
+	} else {
+		server = ftptest.Start(tb, 8)
+		server.SetLatency(latency)
+	}
+	conn, err := remote.Connect(ctx, server.Host(tb), trust, nil)
+	if err != nil {
+		tb.Fatalf("connect: %v", err)
+	}
+	tb.Cleanup(func() { _ = conn.Close() })
+	return server, conn
 }
 
 // TestRunSFTPUploadRequestBudget pins the SFTP requests one small upload into
@@ -117,27 +150,22 @@ func BenchmarkRunUploads(b *testing.B) {
 					}
 				}
 			})
-			b.Run(fmt.Sprintf("ftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
-				server := ftptest.Start(b, 1)
-				server.SetLatency(latency)
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				conn, err := remote.Connect(ctx, server.Host(b), nil, nil)
-				if err != nil {
-					b.Fatalf("connect: %v", err)
-				}
-				b.Cleanup(func() { _ = conn.Close() })
-				// A typical document root sits several directories deep.
-				root, items := perfUploads(b, "/var/www/site/releases/current", shape.count, shape.size)
-				b.SetBytes(int64(shape.count * shape.size))
-				b.ResetTimer()
-				for b.Loop() {
-					if result := Run(context.Background(), conn, root, items, nil); len(result.Completed) != len(items) {
-						b.Fatalf("uploads: %+v", result)
+			for _, secure := range []bool{false, true} {
+				protocol := map[bool]string{false: "ftp", true: "ftps"}[secure]
+				b.Run(fmt.Sprintf("%s/%s/rtt=%s", protocol, shape.name, latency), func(b *testing.B) {
+					server, conn := perfConnectFTP(b, secure, latency)
+					// A typical document root sits several directories deep.
+					root, items := perfUploads(b, "/var/www/site/releases/current", shape.count, shape.size)
+					b.SetBytes(int64(shape.count * shape.size))
+					b.ResetTimer()
+					for b.Loop() {
+						if result := Run(context.Background(), conn, root, items, nil); len(result.Completed) != len(items) {
+							b.Fatalf("uploads: %+v", result)
+						}
 					}
-				}
-				b.ReportMetric(float64(server.CommandCount("MKD"))/float64(b.N), "MKD/op")
-			})
+					b.ReportMetric(float64(server.CommandCount("MKD"))/float64(b.N), "MKD/op")
+				})
+			}
 		}
 	}
 }

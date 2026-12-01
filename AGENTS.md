@@ -84,6 +84,7 @@ Remote editing uses `internal/remoteedit` for scope checks, private cache workin
 ## Code conventions
 
 - **Testing** — prefer real connections (`internal/ftptest`, `internal/sshtest`) or skip. Small hand-written stubs for narrow interfaces (like `diff.RemoteClient` in `internal/diff/engine_test.go`) are fine; do not introduce mock frameworks.
+- **Performance tests** — `sshtest` and `ftptest` simulate latency with `SetLatency` (`internal/nettest`), and `sshtest` counts SFTP requests by type. `internal/app/perf_test.go` and `internal/sync/perf_test.go` pin request counts as budgets instead of time limits; lower a budget when a change saves requests. Run `BenchmarkLoad` and `BenchmarkRunUploads` with `-benchtime=1x`.
 - **No speculative abstractions** — add helpers only when used in 3+ places.
 - **No backwards-compat shims** — if something is unused, delete it.
 - **No error swallowing** — propagate errors to the TUI as typed messages (`MsgDiffError`, session `.Err` field, etc.). Also log connect/sync/diff failures via `internal/log` (see Logging) so they survive past the TUI session.

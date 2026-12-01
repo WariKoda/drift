@@ -54,7 +54,7 @@ func TestLoadDiffItemsUsesSingleFTPSession(t *testing.T) {
 	}
 	defer root.Close()
 
-	sessions, err := loadDiffItems(context.Background(), root, host, conn, items, progress.NewTracker("Connecting…"), nil, nil)
+	sessions, err := loadDiffItems(context.Background(), root, host, conn, items, progress.NewTracker("Connecting…"), nil, nil, nil)
 	if err != nil {
 		t.Fatalf("load diff items: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestEmptyComparisonKeepsTerminalFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if _, err := loadDiffItems(context.Background(), root, host, conn, nil, progress.NewTracker("Connecting…"), nil, nil); !errors.Is(err, terminal) {
+	if _, err := loadDiffItems(context.Background(), root, host, conn, nil, progress.NewTracker("Connecting…"), nil, nil, nil); !errors.Is(err, terminal) {
 		t.Fatalf("empty comparison lost terminal failure: %v", err)
 	}
 }

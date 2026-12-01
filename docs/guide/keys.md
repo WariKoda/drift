@@ -85,6 +85,7 @@
 | `e` | Toggle the last bulk-sync error list (when errors occurred) |
 | `i` | Rebuild scope with / without gitignored paths |
 | `r` | Reload ignore rules, scope, and diffs |
+| `R` | Reload and read every file again, including unchanged ones |
 | `q` / `Esc` | Back to browser |
 
 ## Host manager

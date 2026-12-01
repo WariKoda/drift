@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/WariKoda/drift/internal/config"
-	"github.com/WariKoda/drift/internal/fs"
 	"github.com/WariKoda/drift/internal/ftptest"
 	"github.com/WariKoda/drift/internal/progress"
 )
@@ -31,12 +30,10 @@ func TestLoadReportsARemoteFileCutShortAsAnError(t *testing.T) {
 		return err
 	})
 
-	selection := fs.NewSelectionState()
-	selection.Marked[local] = struct{}{}
 	tracker := progress.NewTracker("Connecting…")
 	loaded, err := Load(tracker.Context(), LoadRequest{
-		Host: server.Host(t), Config: &config.MergedConfig{ProjectRoot: local}, Local: selection,
-		IdleTimeout: time.Minute,
+		Host: server.Host(t), Config: &config.MergedConfig{ProjectRoot: local}, Local: perfSelection(local),
+		IdleTimeout: time.Minute, BaselineDir: t.TempDir(),
 	}, tracker)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -64,5 +61,9 @@ func TestLoadReportsARemoteFileCutShortAsAnError(t *testing.T) {
 		if !failed[name] {
 			t.Errorf("%s: a shortened read went unnoticed", name)
 		}
+	}
+	// Nothing that failed is remembered as equal.
+	if loaded.Scope.Remembered != 0 {
+		t.Errorf("scope = %+v", loaded.Scope)
 	}
 }

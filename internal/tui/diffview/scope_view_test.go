@@ -64,3 +64,34 @@ func TestPlanSummaryTracksActionsWithoutStartingSync(t *testing.T) {
 		t.Fatalf("plan contains inactive scope counters: %q", status)
 	}
 }
+
+// [r] takes unchanged files as equal; [R] asks for every file to be read. The
+// status line says which of the two the comparison on screen was.
+func TestRefreshCanAskForEveryFileToBeRead(t *testing.T) {
+	model := New(nil, testHost(), connectDiffTestHost(t, ftptest.Start(t, 1).Host(t)), nil, 300, 24)
+	model.SetScope(syncpolicy.ScopeSummary{Pairs: 12, Remembered: 9}, syncpolicy.ScopeOptions{IncludeIgnored: true})
+	if status := model.scopeSummaryLabel(); !strings.Contains(status, "9 unchanged, not read again") || strings.Contains(status, "every file read") {
+		t.Fatalf("status = %q", status)
+	}
+
+	for key, wantVerify := range map[string]bool{"r": false, "R": true} {
+		_, cmd := model.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		if cmd == nil {
+			t.Fatalf("[%s] did not request a reload", key)
+		}
+		msg, ok := cmd().(MsgScopeReloadRequested)
+		if !ok || msg.Verify != wantVerify || !msg.IncludeIgnored {
+			t.Fatalf("[%s] requested %#v, want Verify = %v with the ignore setting kept", key, msg, wantVerify)
+		}
+	}
+
+	model.SetScope(syncpolicy.ScopeSummary{Pairs: 12}, syncpolicy.ScopeOptions{Verify: true})
+	if status := model.scopeSummaryLabel(); !strings.Contains(status, "every file read") || strings.Contains(status, "not read again") {
+		t.Fatalf("status after verification = %q", status)
+	}
+	// A reload that follows, for instance after a sync, trusts the baseline again.
+	_, cmd := model.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if msg := cmd().(MsgScopeReloadRequested); msg.Verify {
+		t.Fatal("verification carried over to the next refresh")
+	}
+}

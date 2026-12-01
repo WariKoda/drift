@@ -251,6 +251,13 @@ Statuszeile "include ignored: on". Erneut `i` schaltet zurück.
 **A2. Abbruch beim Laden.** `r` und sofort `q`. Erwartet: zurück im Browser,
 kein verspätetes Ergebnis, "cancelled network activity" in `drift.log`.
 
+**A3. Unveränderte Dateien.** Nach einem vollständigen Vergleich `r`. Erwartet:
+die Statuszeile zählt die gleichen Dateien als "unchanged, not read again". `R`
+liest alle erneut; die Statuszeile zeigt "every file read". Danach eine gleiche
+Datei auf dem Server mit gleicher Größe und neuer Zeit überschreiben und `r`
+drücken: nur diese Datei erscheint. Die Baseline liegt in
+`.state/home/.cache/drift/baseline/`.
+
 ## Externer Remote-Editor
 
 Diese Fälle sind zusätzlich mit SFTP und FTPS, nach Möglichkeit auch mit einem

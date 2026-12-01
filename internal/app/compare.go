@@ -179,7 +179,7 @@ func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, j
 	return context.Cause(ctx)
 }
 
-func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, trust *tlstrust.Manager, required *tlstrust.Challenge) ([]diff.Session, error) {
+func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, trust *tlstrust.Manager, required *tlstrust.Challenge, base *baseline) ([]diff.Session, error) {
 	results := make([]*diff.Session, len(items))
 	var jobs []int
 	for i, item := range items {
@@ -209,13 +209,28 @@ func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn re
 		if tracked, ok := workerConn.(*loadClient); ok {
 			activity = tracked.activity.checkpoint
 		}
+		remoteInfo, statErr := item.Remote, error(nil)
+		if base != nil && remoteInfo == nil && !item.RemoteMissing {
+			// The comparison would ask the server next. Asking here lets the
+			// baseline see the answer before any content is read.
+			remoteInfo, statErr = workerConn.Stat(item.RemotePath)
+		}
 		var client diff.RemoteClient = workerConn
-		if item.Remote != nil || item.RemoteMissing {
-			client = knownRemote{Client: workerConn, path: item.RemotePath, info: item.Remote, missing: item.RemoteMissing}
+		if remoteInfo != nil || item.RemoteMissing || statErr != nil {
+			client = knownRemote{Client: workerConn, path: item.RemotePath, info: remoteInfo, missing: item.RemoteMissing, err: statErr}
+		}
+		var localInfo os.FileInfo
+		if base != nil {
+			localInfo, _ = root.Stat(item.LocalPath)
+			if base.unchanged(item.LocalPath, item.RemotePath, localInfo, remoteInfo) {
+				return
+			}
 		}
 		result, diffErr := diff.CompareWithActivity(root, item.LocalPath, item.RemotePath, client, activity)
 		if diffErr != nil {
 			log.Error("diff compare failed", "local", item.LocalPath, "remote", item.RemotePath, "err", diffErr)
+		} else if result != nil {
+			base.record(!result.HasDiff(), item.LocalPath, item.RemotePath, localInfo, remoteInfo)
 		}
 		if diffErr == nil && result != nil && !result.HasDiff() {
 			return

@@ -47,6 +47,8 @@ Screens handle interaction and rendering only. Building diff sessions lives in `
 
 `internal/architecture/architecture_test.go` enforces these import and call boundaries over production Go files. Browser connection/listing, host tests, and diff image loading use `app.BrowseRemote`, `app.TestHost`, and `app.LoadImagePair`, not direct screen connections.
 
+`app.Load` remembers the pairs it found equal in a baseline (`internal/app/baseline.go`), with the size and modification time of both sides, and takes a pair whose two sides still show those values as equal without reading it. Only a comparison that read both sides writes an entry; a side without a modification time is never evidence. `ScopeOptions.Verify` (`R` in the diff) reads every pair and applies to that one comparison. The baseline is a cache: it decides which files are read, never what a sync transfers, and a missing or damaged file means a full comparison. `LoadRequest.BaselineDir` is empty unless `cmd` sets it through `App.SetBaselineDir`, so tests remember nothing by default and never write to the user's cache.
+
 Path translation between local and remote is handled by `internal/pathmap`. When effective host-level or project-level fallback mappings are configured, only files within those mappings may be synced. Paths otherwise fall back to `host.RootPath`-relative translation.
 
 ### Connections, local roots & keep-alive
@@ -106,7 +108,7 @@ remote.Client        // Stat, ReadDir, Open, ReadFile, Upload, Walk, DeleteFile,
 fs.Listing           // one directory of a remote walk: entries plus whether they can replace a Stat (Exact) and prove absence (Complete)
 diff.Session         // {LocalPath, RemotePath, Result *DiffResult, Err, Loaded}
 diff.DiffResult      // comparison output; HasDiff() reports whether files differ
-app.LoadRequest      // host, selections, scope options, optional connection and trust for app.Load
+app.LoadRequest      // host, selections, scope options, optional connection, trust and baseline directory for app.Load
 progress.Tracker     // progress counters plus the cancellation context of one operation
 sync.Item            // {LocalPath, RemotePath, Decision}; sync.Run executes a list of them
 diffview.SyncDir     // DirNone / DirUpload / DirDownload / DirDeleteLocal / DirDeleteRemote
@@ -148,6 +150,7 @@ drift writes no files into a project's working tree (see [`docs/adr/0001-projekt
 | Write lock       | `~/.config/drift/write.lock` (mode 600, permanent `flock` lock — never unlink)|
 | Log file         | `~/.config/drift/drift.log` (default when `--log`/`--debug` is enabled)       |
 | Remote-edit cache| `<os.UserCacheDir()>/drift/remote-edit/` (mode 700, private working copies)   |
+| Compare baseline | `<os.UserCacheDir()>/drift/baseline/` (mode 700, one JSON file per project and server) |
 | SSH host keys    | `~/.ssh/known_hosts` (written only when a key is trusted permanently)         |
 
 - **Project identity**: `config.Load(root, slug)` takes the slug explicitly because `internal/project` imports `internal/config` for `config.Dir()`. An empty slug means no project, so only global hosts are exposed. Directory-to-project lookup uses `Registry.FindByPathPrefix(dir)` (longest match wins); `cmd/root.go` resolves it in `loadAll` and stores it as `MergedConfig.ProjectSlug`. Unregistered Git repositories trigger the registration prompt (`registerCandidate`, `project.GitRoot`/`SuggestRoot`, `worthStayingIn`, `adoptRegisteredProject`).

@@ -400,3 +400,45 @@ func BenchmarkLoadIgnoredRemote(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkLoadRemembered measures the comparison of an unchanged project
+// that an earlier comparison has already found equal: the common case of
+// every refresh and of the reload after a sync.
+//
+//	go test ./internal/app -run '^$' -bench BenchmarkLoadRemembered -benchtime=1x
+func BenchmarkLoadRemembered(b *testing.B) {
+	tree := perfTree{dirs: 40, filesPerDir: 10, fileSize: 8 * 1024}
+	for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
+		b.Run(fmt.Sprintf("sftp/small=400x8KiB/rtt=%s", latency), func(b *testing.B) {
+			server, local, trust := perfSFTP(b, tree)
+			server.SetLatency(latency)
+			cache := b.TempDir()
+			load := func() LoadResult {
+				tracker := progress.NewTracker("Connecting…")
+				loaded, err := Load(tracker.Context(), LoadRequest{
+					Host:        server.Host(),
+					Config:      &config.MergedConfig{ProjectRoot: local},
+					Local:       perfSelection(local),
+					Trust:       trust,
+					IdleTimeout: time.Minute,
+					BaselineDir: cache,
+				}, tracker)
+				if err != nil {
+					b.Fatalf("load: %v", err)
+				}
+				_ = loaded.Conn.Close()
+				_ = loaded.Root.Close()
+				return loaded
+			}
+			load() // the first comparison reads every file and is not measured
+			server.ResetRequests()
+			b.ResetTimer()
+			for b.Loop() {
+				if loaded := load(); len(loaded.Sessions) != 0 || loaded.Scope.Remembered != tree.files() {
+					b.Fatalf("%d sessions, %d remembered", len(loaded.Sessions), loaded.Scope.Remembered)
+				}
+			}
+			b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
+		})
+	}
+}

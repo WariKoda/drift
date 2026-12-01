@@ -197,7 +197,7 @@ func (m Model) renderDiffPaneRows(s *diff.Session) []string {
 	var content []string
 	switch {
 	case m.showHelp:
-		content = paddedContentRows([]string{"Diff help — [?], [Esc] or [q] to close", "", "[v] unified / split / auto", "[←/→] horizontal scroll, [w] wrap long lines", "[j/k], [PgUp/PgDn] vertical scroll", "[Tab/Shift+Tab] next / previous file", "[</>] narrower / wider file list", "[f] show / hide full local and remote paths", "[m] one file / all files, [z] fold the current file there", "[o] show / hide the diff of a file with very long lines", "File list: ~ changed, L local only, R remote only, B binary, ! error", "[[/]] previous / next hunk across files", "[Enter/l], [h], [c] fold controls", "[L] 10 more lines at the first fold, [+/-] more / less context", "[Space/A] action for current / all files", "[s/S] sync current / all", "[u/d] quick upload / download", "[i] include ignored, [r] refresh"}, vh, dw)
+		content = paddedContentRows([]string{"Diff help — [?], [Esc] or [q] to close", "", "[v] unified / split / auto", "[←/→] horizontal scroll, [w] wrap long lines", "[j/k], [PgUp/PgDn] vertical scroll", "[Tab/Shift+Tab] next / previous file", "[</>] narrower / wider file list", "[f] show / hide full local and remote paths", "[m] one file / all files, [z] fold the current file there", "[o] show / hide the diff of a file with very long lines", "File list: ~ changed, L local only, R remote only, B binary, ! error", "[[/]] previous / next hunk across files", "[Enter/l], [h], [c] fold controls", "[L] 10 more lines at the first fold, [+/-] more / less context", "[Space/A] action for current / all files", "[s/S] sync current / all", "[u/d] quick upload / download", "[i] include ignored, [r] refresh", "[R] refresh and read every file again"}, vh, dw)
 	case m.showErrors:
 		content = m.renderErrorListRows(vh, dw)
 	case m.continuous():
@@ -530,6 +530,12 @@ func (m Model) scopeSummaryLabel() string {
 	}
 	if m.scope.ExplicitIgnoredIncluded > 0 {
 		parts = append(parts, fmt.Sprintf("%d explicit ignored included", m.scope.ExplicitIgnoredIncluded))
+	}
+	if m.scope.Remembered > 0 {
+		parts = append(parts, fmt.Sprintf("%d unchanged, not read again", m.scope.Remembered))
+	}
+	if m.scopeOptions.Verify {
+		parts = append(parts, "every file read")
 	}
 	if m.scopeOptions.IncludeIgnored {
 		parts = append(parts, "include ignored: on")

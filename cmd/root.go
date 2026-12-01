@@ -229,6 +229,14 @@ func runProgram(app tui.App, output *termimage.Output, mouse bool) error {
 		}
 	}
 
+	// Comparisons remember equal files in the user cache. Without a cache
+	// directory they still work and read every file each time.
+	if cacheDir, err := os.UserCacheDir(); err != nil {
+		log.Error("no cache directory for the comparison baseline", "err", err)
+	} else {
+		app.SetBaselineDir(filepath.Join(cacheDir, "drift", "baseline"))
+	}
+
 	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithOutput(output)}
 	if mouse {
 		// CellMotion, not AllMotion: clicks and wheel plus drag, but no event

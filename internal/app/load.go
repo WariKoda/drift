@@ -40,6 +40,9 @@ type LoadRequest struct {
 	Required *tlstrust.Challenge
 	// IdleTimeout cancels a comparison without progress; zero means 60 seconds.
 	IdleTimeout time.Duration
+	// BaselineDir is where equal pairs are remembered between comparisons, so
+	// that unchanged files are not read again. Empty remembers nothing.
+	BaselineDir string
 }
 
 // LoadResult is a finished comparison. The caller owns Conn and Root and
@@ -409,7 +412,14 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 		items = append(items, item)
 	}
 
-	sessions, securityErr := loadDiffItems(ctx, root, host, conn, items, prog, trust, required)
+	base := openBaseline(req.BaselineDir, cfg.ProjectRoot, host)
+	if base != nil {
+		base.verify = options.Verify
+	}
+	sessions, securityErr := loadDiffItems(ctx, root, host, conn, items, prog, trust, required, base)
+	// What was compared stays compared, also when the load ends early.
+	base.save(root)
+	scope.Remembered = base.remembered()
 	if securityErr != nil {
 		return LoadResult{}, abort(securityErr)
 	}

@@ -72,6 +72,9 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 		result.RemoteOnly = true
 		if result.SizeRemote <= maxTextSize {
 			data, err := client.ReadFile(remotePath)
+			if err == nil {
+				err = checkRemoteSize(remotePath, int64(len(data)), result.SizeRemote)
+			}
 			if err != nil {
 				return result, err
 			}
@@ -126,7 +129,7 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 			return result, nil
 		}
 
-		equal, err := contentEqual(root, localPath, remotePath, client, activity)
+		equal, err := contentEqual(root, localPath, remotePath, client, activity, result.SizeRemote)
 		if err != nil {
 			return result, err
 		}
@@ -139,6 +142,9 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 		return result, err
 	}
 	remoteData, err := client.ReadFile(remotePath)
+	if err == nil {
+		err = checkRemoteSize(remotePath, int64(len(remoteData)), result.SizeRemote)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -154,9 +160,26 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 	return result, nil
 }
 
+// checkRemoteSize fails when a remote file did not arrive with the size the
+// server reported for it.
+//
+// An FTP data connection has no marker for the end of a file, and Go's TLS
+// client reports a clean end when the stream stops without the closing alert.
+// A transfer cut short on the way would otherwise show up as a difference
+// between the two files, and a later sync would act on it. The size comes
+// over the control connection, which TLS protects in full.
+func checkRemoteSize(remotePath string, got, want int64) error {
+	if got == want {
+		return nil
+	}
+	return fmt.Errorf("remote file %s arrived with %d bytes, the server reports %d: the connection was cut or the file changed; compare again",
+		remotePath, got, want)
+}
+
 // contentEqual compares local and remote content with constant memory. It is
-// used when a line diff would be too expensive to build.
-func contentEqual(root *fs.Root, localPath, remotePath string, client RemoteClient, activity func() error) (bool, error) {
+// used when a line diff would be too expensive to build. remoteSize is what
+// the server reported for the remote file.
+func contentEqual(root *fs.Root, localPath, remotePath string, client RemoteClient, activity func() error, remoteSize int64) (bool, error) {
 	localFile, err := root.Open(localPath)
 	if err != nil {
 		return false, err
@@ -170,12 +193,15 @@ func contentEqual(root *fs.Root, localPath, remotePath string, client RemoteClie
 	if err != nil {
 		return false, err
 	}
-	remoteSum, remoteSize, err := digestAndClose(remoteFile)
+	remoteSum, received, err := digestAndClose(remoteFile)
 	if err != nil {
 		return false, fmt.Errorf("hash remote file %s: %w", remotePath, err)
 	}
+	if err := checkRemoteSize(remotePath, received, remoteSize); err != nil {
+		return false, err
+	}
 
-	return localSize == remoteSize && localSum == remoteSum, nil
+	return localSize == received && localSum == remoteSum, nil
 }
 
 type activityReader struct {

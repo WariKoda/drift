@@ -43,6 +43,7 @@ type Server struct {
 	dropCommand func(command, argument string) bool
 	denyCommand func(command, argument string) bool
 	sendData    func(net.Conn, string) error
+	storeData   func(string) string
 	wg          sync.WaitGroup
 }
 
@@ -128,6 +129,14 @@ func (s *Server) SetSendData(fn func(data net.Conn, content string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sendData = fn
+}
+
+// SetStoreData replaces what an upload stores, for tests of a server that
+// keeps less than it was sent and still reports a complete transfer.
+func (s *Server) SetStoreData(fn func(received string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.storeData = fn
 }
 
 // AddFile stores content at remotePath.
@@ -347,7 +356,14 @@ func (s *Server) serve(conn net.Conn) {
 				var received strings.Builder
 				_, err = io.Copy(&received, data)
 				if err == nil {
-					s.AddFile(argument, received.String())
+					content := received.String()
+					s.mu.Lock()
+					store := s.storeData
+					s.mu.Unlock()
+					if store != nil {
+						content = store(content)
+					}
+					s.AddFile(argument, content)
 				}
 			}
 			closeErr := data.Close()

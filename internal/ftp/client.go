@@ -357,14 +357,54 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 		}
 	}()
 
-	if err := c.conn.Stor(stagePath, src); err != nil {
+	source := &countingReader{Reader: src}
+	if err := c.conn.Stor(stagePath, source); err != nil {
 		return fmt.Errorf("stor staged file for %s: %w", remotePath, err)
+	}
+	if err := c.checkStored(stagePath, source.read); err != nil {
+		return fmt.Errorf("staged file for %s: %w", remotePath, err)
 	}
 	if err := c.conn.Rename(stagePath, remotePath); err != nil {
 		return fmt.Errorf("replace remote %s: %w", remotePath, err)
 	}
 	committed = true
 	return nil
+}
+
+// checkStored compares the size of the staged upload with what was sent,
+// before the file replaces its target. It requires opMu.
+//
+// An FTP data connection has no marker for the end of a file. A server that
+// sees the connection end early stores what it got and may still answer that
+// the transfer is complete, also under TLS when the closing alert is not
+// enforced. The size comes over the control connection. A server without
+// SIZE cannot be asked, and the upload goes on as before.
+func (c *Client) checkStored(stagePath string, sent int64) error {
+	stored, err := c.conn.FileSize(stagePath)
+	if err != nil {
+		var reply *textproto.Error
+		if errors.As(err, &reply) && (reply.Code == ftplib.StatusNotImplemented ||
+			reply.Code == ftplib.StatusBadCommand || reply.Code == ftplib.StatusNotImplementedParameter) {
+			return nil
+		}
+		return fmt.Errorf("check size: %w", err)
+	}
+	if stored != sent {
+		return fmt.Errorf("the server stored %d of %d bytes; the connection was cut", stored, sent)
+	}
+	return nil
+}
+
+// countingReader counts what an upload has taken from its source.
+type countingReader struct {
+	io.Reader
+	read int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.read += int64(n)
+	return n, err
 }
 
 const maxWalkWorkers = 4

@@ -958,13 +958,15 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		host := *a.state.SelectedHost
 		view := a.diffView.SnapshotView()
-		closeDiff := a.diffView.Close()
+		// The comparison takes over an open connection instead of logging in
+		// again; without one it connects itself.
+		conn, closeDiff := a.diffView.Release()
 		a.watchConnection(nil)
 		a.state.Screen = ScreenBrowser
 		tracker := progress.NewTracker("Connecting…")
 		requestID := a.beginDiffRequest()
 		a.pendingDiffView, a.pendingDiffViewID = &view, requestID
-		load := diffview.LoadCmd(requestID, a.loadRequest(host, nil, nil), tracker)
+		load := diffview.LoadCmd(requestID, a.loadRequest(host, conn, nil), tracker)
 		return a, tea.Sequence(closeDiff, tea.Batch(load,
 			a.startNetworkActivity(activityDiffLoad, "Rebuilding sync scope…", tracker)))
 

@@ -157,9 +157,17 @@ func (p Policy) TLSConfig(endpoint Endpoint) *tls.Config {
 	var mu sync.Mutex
 	var controlFingerprint string
 	return &tls.Config{
-		ServerName:         endpoint.Hostname,
-		MinVersion:         tls.VersionTLS12,
-		MaxVersion:         tls.VersionTLS12,
+		ServerName: endpoint.Hostname,
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+		// Every listing and transfer opens a data connection of its own. With
+		// the session of the control connection at hand it resumes that
+		// session instead of negotiating a new one, which saves a round trip
+		// and the public-key work. vsftpd refuses a data connection that does
+		// not, in its default configuration. The configuration belongs to
+		// one connection, so the cache holds that connection's session.
+		// VerifyConnection also runs for a resumed session.
+		ClientSessionCache: tls.NewLRUClientSessionCache(1),
 		InsecureSkipVerify: true, //nolint:gosec // VerifyConnection below performs complete verification
 		VerifyConnection: func(state tls.ConnectionState) error {
 			mu.Lock()

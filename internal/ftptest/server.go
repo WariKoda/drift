@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -35,16 +36,19 @@ type Server struct {
 	maxSessions int
 	tlsConfig   *tls.Config // non-nil for explicit-TLS FTPS
 
-	mu          sync.Mutex
-	files       map[string]string
-	accepted    int
-	rejected    int
-	commands    []string
-	dropCommand func(command, argument string) bool
-	denyCommand func(command, argument string) bool
-	sendData    func(net.Conn, string) error
-	storeData   func(string) string
-	wg          sync.WaitGroup
+	mu           sync.Mutex
+	files        map[string]string
+	accepted     int
+	rejected     int
+	commands     []string
+	dropCommand  func(command, argument string) bool
+	denyCommand  func(command, argument string) bool
+	sendData     func(net.Conn, string) error
+	storeData    func(string) string
+	requireReuse bool // refuse a data connection that negotiates a new TLS session
+	resumedData  int
+	freshData    int
+	wg           sync.WaitGroup
 }
 
 // Start runs a plain FTP server until the test ends.
@@ -129,6 +133,23 @@ func (s *Server) SetSendData(fn func(data net.Conn, content string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sendData = fn
+}
+
+// RequireSessionReuse makes the server refuse a protected data connection
+// that does not resume the TLS session of its control connection, as vsftpd
+// and ProFTPD do in their default configuration.
+func (s *Server) RequireSessionReuse() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requireReuse = true
+}
+
+// DataSessions counts the protected data connections that resumed a TLS
+// session and those that negotiated a new one.
+func (s *Server) DataSessions() (resumed, fresh int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resumedData, s.freshData
 }
 
 // SetStoreData replaces what an upload stores, for tests of a server that
@@ -266,6 +287,19 @@ func (s *Server) serve(conn net.Conn) {
 		secured := tls.Server(data, s.tlsConfig)
 		if err := secured.Handshake(); err != nil {
 			return data, err // the caller still closes the raw connection
+		}
+		resumed := secured.ConnectionState().DidResume
+		s.mu.Lock()
+		if resumed {
+			s.resumedData++
+		} else {
+			s.freshData++
+		}
+		refuse := s.requireReuse && !resumed
+		s.mu.Unlock()
+		if refuse {
+			_ = reply("522 SSL connection failed: session reuse required")
+			return data, errors.New("data connection did not resume the TLS session")
 		}
 		return secured, nil
 	}

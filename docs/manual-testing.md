@@ -22,8 +22,8 @@ lokal und braucht Docker, Go und Git.
 
 Alles, was das Kit schreibt, liegt in `scripts/manual-test/.state/`:
 
-- `project/` ist das Testprojekt: `src/` mit drei Textdateien, `assets/big.bin`
-  (3 MB), `.hidden` und ein per `.gitignore` ignoriertes `.env`.
+- `project/` ist das Testprojekt: `src/` mit drei Textdateien und einem per
+  `.gitignore` ignorierten `.env`, `assets/big.bin` (3 MB) und `.hidden`.
 - `sftproot/` und `ftproot/` sind die Serverseiten. Man kann dort direkt
   Dateien anlegen, ändern und löschen, um Remote-Änderungen zu erzeugen.
 - `home/` ist das `HOME` der drift-Sitzung, mit eigener Konfiguration,
@@ -237,15 +237,15 @@ Erwartet: Die Staging-Datei steht nicht in der Liste, die Statuszeile meldet
 "1 fixed excluded".
 
 **F7. Login-Limit.** `mt.sh ftps 0 2`, in drift `q` und `s`.
-Erwartet: Der Vergleich lädt vollständig. `drift.log` enthält "extra diff
-worker connect failed, reducing parallelism".
+Erwartet: Der Vergleich lädt vollständig. `drift.log` enthält "FTP server
+refused a further connection".
 
 **F8. Server nicht erreichbar.** `mt.sh down`, in drift `q` und `s`.
 Erwartet: eine Fehlermeldung mit "connection refused". drift läuft weiter.
 
 ## Allgemein
 
-**A1. Ignorierte Dateien.** Im Vergleich `i`. Erwartet: `.env` erscheint,
+**A1. Ignorierte Dateien.** Im Vergleich `i`. Erwartet: `src/.env` erscheint,
 Statuszeile "include ignored: on". Erneut `i` schaltet zurück.
 
 **A2. Abbruch beim Laden.** `r` und sofort `q`. Erwartet: zurück im Browser,

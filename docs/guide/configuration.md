@@ -173,6 +173,19 @@ have an unknown result on the server.
 
 Keep-alive cannot prevent every server idle limit or network failure.
 
+## Connections to an FTP server
+
+An FTP or FTPS connection handles one listing or transfer at a time. To scan, compare
+and sync several files at once, drift logs in up to four times with the same account.
+It does so only while work overlaps, and it closes a further connection again after 15
+seconds without use, so a server that limits logins per account is not kept busy while
+you read a diff.
+
+If the server refuses a further login, drift goes on with the connections it has and
+does not ask again in that session. Losing any of the connections during a transfer
+ends the session like a lost first connection, because the result of that transfer is
+unknown. SFTP needs one connection for everything.
+
 ## FTPS certificate trust
 
 drift checks FTPS certificates against the operating system trust store, including the

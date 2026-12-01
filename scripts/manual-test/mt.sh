@@ -44,7 +44,7 @@ seed() {
 	printf 'nested\n' >"$project/src/nested/deep.txt"
 	head -c 3000000 /dev/urandom >"$project/assets/big.bin"
 	printf 'hidden\n' >"$project/.hidden"
-	printf 'SECRET=1\n' >"$project/.env"
+	printf 'SECRET=1\n' >"$project/src/.env"
 	printf '.env\n' >"$project/.gitignore"
 	git -C "$project" init -q
 
@@ -79,11 +79,12 @@ HOSTS
 }
 
 # checksums DIR [PATH...] hashes the files under DIR, or only under the given
-# paths of it. Staging files of interrupted transfers are left out.
+# paths of it. Staging files of interrupted transfers are left out, and so is
+# the ignored .env, which only reaches a server when a sync includes it.
 checksums() {
 	local dir=$1
 	shift
-	(cd "$dir" 2>/dev/null && find "${@:-.}" -path ./.git -prune -o -type f ! -name '.*drift-tmp-*' -print0 2>/dev/null | xargs -0 -r sha256sum | sort -k2) || true
+	(cd "$dir" 2>/dev/null && find "${@:-.}" -path ./.git -prune -o -type f ! -name '.*drift-tmp-*' ! -name .env -print0 2>/dev/null | xargs -0 -r sha256sum | sort -k2) || true
 }
 
 case ${1:-} in
@@ -115,8 +116,8 @@ pause | unpause | kill)
 	;;
 status)
 	compose ps
-	# Only src/ and assets/ are synced; .hidden, .gitignore and the ignored
-	# .env stay local and would make matching sides look different.
+	# Only src/ and assets/ are synced; .hidden and .gitignore stay local and
+	# would make matching sides look different.
 	echo "--- project (src, assets)"
 	checksums "$STATE/project" ./src ./assets
 	for side in sftproot ftproot; do

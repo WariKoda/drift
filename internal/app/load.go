@@ -416,7 +416,7 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 	if base != nil {
 		base.verify = options.Verify
 	}
-	sessions, securityErr := loadDiffItems(ctx, root, host, conn, items, prog, trust, required, base)
+	sessions, securityErr := loadDiffItems(ctx, root, host, conn, items, prog, base)
 	// What was compared stays compared, also when the load ends early.
 	base.save(root)
 	scope.Remembered = base.remembered()

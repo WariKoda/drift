@@ -38,7 +38,7 @@ func TestVerifiedMissingPaths(t *testing.T) {
 				} else if operation == "read directory" {
 					_, err = c.ReadDir(tc.target)
 				} else {
-					err = c.WalkFiles(tc.target, func(p string) error { return fmt.Errorf("unexpected file %s", p) })
+					err = walkFiles(c, tc.target, func(p string) error { return fmt.Errorf("unexpected file %s", p) })
 				}
 				if err == nil || errors.Is(err, os.ErrNotExist) != tc.missing {
 					t.Fatalf("error = %v, want missing=%v", err, tc.missing)
@@ -67,7 +67,7 @@ func TestWalkDescendantFailureIsNotMissingRoot(t *testing.T) {
 		listingErrors: map[string]string{"/root/vanished": "550 child unavailable"},
 	})
 	c := s.connect(t, 0, testProbeTimeout)
-	err := c.WalkFiles("/root", func(string) error { return nil })
+	err := walkFiles(c, "/root", func(string) error { return nil })
 	if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "child unavailable") {
 		t.Fatalf("descendant failure = %v", err)
 	}

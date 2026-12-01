@@ -25,7 +25,7 @@ func TestWalkFilesSkipsRemoteSymlinks(t *testing.T) {
 
 	client := connectLocal(t, server, 0, time.Second)
 	var got []string
-	if err := client.WalkFiles(server.root, func(p string) error {
+	if err := walkFiles(client, server.root, func(p string) error {
 		got = append(got, filepath.Base(p))
 		return nil
 	}); err != nil {

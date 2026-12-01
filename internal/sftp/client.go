@@ -405,53 +405,90 @@ func (c *Client) DeleteFile(remotePath string) error {
 	return c.sftp.Remove(remotePath)
 }
 
-// WalkFiles calls fn for every regular file under remoteRoot, recursively.
-// Symlinks, FIFOs, sockets and devices are skipped, matching the local walker.
-// A listing error on any directory is propagated rather than skipped: swallowing
-// it would silently drop that subtree from the walk, so its files would never be
-// compared or synced.
-func (c *Client) WalkFiles(remoteRoot string, fn func(path string) error) error {
-	return c.WalkFilesWithActivity(remoteRoot, fn, nil)
-}
+// maxWalkRequests is how many directories of a level are listed at once. The
+// requests share the connection, so each one only adds a round trip in flight.
+const maxWalkRequests = 16
 
-// WalkFilesWithActivity reports every visited entry, including empty directories.
-func (c *Client) WalkFilesWithActivity(remoteRoot string, fn func(string) error, activity func() error) error {
-	walker := c.sftp.Walk(remoteRoot)
-	root := true
-	for walker.Step() {
-		if activity != nil {
-			if err := activity(); err != nil {
-				return err
-			}
-		}
-		if err := walker.Err(); err != nil {
-			return fmt.Errorf("walk %s: %w", walker.Path(), err)
-		}
-		// The library reduces a listed name to its last element, so a server
-		// that sends "x/.." yields the entry "..", and the walker would join
-		// it and climb out of remoteRoot. Only the first step is the root
-		// itself; every later one carries a name from a listing.
-		if !root {
-			if err := fs.CheckEntryName(walker.Stat().Name()); err != nil {
-				return fmt.Errorf("walk %s: %w", walker.Path(), err)
-			}
-		}
-		root = false
-		if walker.Stat().IsDir() {
-			if walker.Path() != remoteRoot && fs.ShouldSkipDir(path.Base(walker.Path())) {
-				walker.SkipDir()
-			}
-			continue
-		}
-		// Everything that is not a regular file is skipped, as it is locally.
-		// A remote symlink would otherwise be followed by the later Stat and
-		// Open and its target downloaded as an ordinary file.
-		if !walker.Stat().Mode().IsRegular() {
-			continue
-		}
-		if err := fn(walker.Path()); err != nil {
+// Walk lists remoteRoot and the directories below it level by level; see
+// remote.Client. A root that is not a directory, such as a symlink to one,
+// is not listed, matching the local walker.
+func (c *Client) Walk(remoteRoot string, visit func([]fs.Listing) ([]string, error), activity func() error) error {
+	info, err := c.sftp.Lstat(remoteRoot)
+	if err != nil {
+		return fmt.Errorf("walk %s: %w", remoteRoot, err)
+	}
+	if activity != nil {
+		if err := activity(); err != nil {
 			return err
 		}
 	}
+	if !info.IsDir() {
+		return nil
+	}
+	for level := []string{remoteRoot}; len(level) > 0; {
+		listings, err := c.listLevel(level, activity)
+		if err != nil {
+			return err
+		}
+		next, err := visit(listings)
+		if err != nil {
+			return err
+		}
+		level = level[:0]
+		for _, dir := range next {
+			if !fs.ShouldSkipDir(path.Base(dir)) {
+				level = append(level, dir)
+			}
+		}
+	}
 	return nil
+}
+
+// listLevel lists every directory in dirs and keeps their order. A listing
+// error on any directory is returned rather than skipped: swallowing it would
+// silently drop that subtree, so its files would never be compared or synced.
+func (c *Client) listLevel(dirs []string, activity func() error) ([]fs.Listing, error) {
+	listings := make([]fs.Listing, len(dirs))
+	var mu sync.Mutex
+	var firstErr error
+	failed := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return firstErr != nil
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(maxWalkRequests, len(dirs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if failed() {
+					continue
+				}
+				entries, err := c.ReadDir(dirs[i])
+				if err != nil {
+					err = fmt.Errorf("walk %s: %w", dirs[i], err)
+				} else if activity != nil {
+					err = activity()
+				}
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					continue
+				}
+				// SFTP names every entry and reports the attributes of Stat.
+				listings[i] = fs.Listing{Dir: dirs[i], Entries: entries, Exact: true, Complete: true}
+			}
+		}()
+	}
+	for i := range dirs {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return listings, firstErr
 }

@@ -19,6 +19,16 @@ All notable changes to this project will be documented in this file.
   per directory
 - the comparison after a sync or a refresh keeps the open connection instead of
   logging in again. After a connection loss it still reconnects
+- scanning a remote folder no longer lists directories that `.gitignore` excludes,
+  such as caches or installed dependencies on the server. A project with 200 ignored
+  remote directories took 0.45 s instead of 17.2 s to compare at 20 ms per round trip.
+  The status line counts such a directory once instead of counting every file in it
+- over SFTP the remote scan lists up to 16 directories at once and the comparison
+  takes size and time of each file from those listings instead of asking again:
+  comparing 400 unchanged files took 2.1 s instead of 5.5 s at 20 ms per round trip.
+  FTP servers with MLSD save the same request per file
+- over FTP a scan logs in further connections only when a folder has several
+  subfolders; a single folder is scanned over the connection that is already open
 
 ## [0.3.1] - 2026-12-01
 

@@ -150,8 +150,8 @@ func TestLoadSFTPRequestBudget(t *testing.T) {
 	for name, limit := range map[string]int{
 		"OPENDIR": listed,
 		"READDIR": 2 * listed,
-		// One per file from diff.Compare; the listings already carried the data.
-		"STAT": files,
+		// The listings say what a Stat of each file would.
+		"STAT": 0,
 		"OPEN": files,
 		// The read that returns the file and the read that reports its end.
 		"READ": 2 * files,
@@ -278,9 +278,9 @@ func TestLoadClassifiesDirectoriesPerLevel(t *testing.T) {
 	}
 }
 
-// A marked remote file is looked at once to tell a file from a directory and
-// once by the comparison. A third request used to repeat the first.
-func TestLoadStatsMarkedRemoteFileTwice(t *testing.T) {
+// A marked remote file is looked at once, to tell a file from a directory.
+// The comparison reuses that answer; two further requests used to repeat it.
+func TestLoadStatsMarkedRemoteFileOnce(t *testing.T) {
 	tree := perfTree{dirs: 1, filesPerDir: 3, fileSize: 1024}
 	server, local, trust := perfSFTP(t, tree)
 	host := server.Host()
@@ -305,8 +305,8 @@ func TestLoadStatsMarkedRemoteFileTwice(t *testing.T) {
 	if loaded.Scope.Pairs != tree.files() {
 		t.Fatalf("scope = %+v", loaded.Scope)
 	}
-	if stats := server.Requests()["STAT"]; stats > 2*tree.files() {
-		t.Errorf("%d STAT requests for %d marked files, budget %d", stats, tree.files(), 2*tree.files())
+	if stats := server.Requests()["STAT"]; stats > tree.files() {
+		t.Errorf("%d STAT requests for %d marked files, budget %d", stats, tree.files(), tree.files())
 	}
 }
 
@@ -364,6 +364,39 @@ func BenchmarkReload(b *testing.B) {
 			server, local := perfFTP(b, tree)
 			server.SetLatency(latency)
 			reload(b, server.Host(b), local, nil, mode.keep)
+		})
+	}
+}
+
+// BenchmarkLoadIgnoredRemote measures a project whose server holds a large
+// ignored directory, such as a cache or installed dependencies: 200
+// directories below var/, which .gitignore names.
+//
+//	go test ./internal/app -run '^$' -bench BenchmarkLoadIgnoredRemote -benchtime=1x
+func BenchmarkLoadIgnoredRemote(b *testing.B) {
+	tree := perfTree{dirs: 2, filesPerDir: 10, fileSize: 1024}
+	ignored := perfTree{dirs: 200, filesPerDir: 2, fileSize: 64}
+	for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
+		b.Run(fmt.Sprintf("sftp/rtt=%s", latency), func(b *testing.B) {
+			b.Setenv("HOME", b.TempDir())
+			remote := b.TempDir()
+			tree.writeTo(b, remote, time.Now().Add(-2*time.Hour))
+			ignored.writeTo(b, filepath.Join(remote, "var"), time.Now().Add(-2*time.Hour))
+			local := perfProject(b, tree)
+			if err := os.WriteFile(filepath.Join(local, ".gitignore"), []byte("var/\n.gitignore\n"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			server := sshtest.Start(b, remote)
+			server.SetLatency(latency)
+			trust := tlstrust.NewManager()
+			trust.HostKeys().Trust(server.Challenge())
+			b.ResetTimer()
+			for b.Loop() {
+				if sessions := perfLoad(b, server.Host(), local, trust); sessions != 0 {
+					b.Fatalf("identical trees produced %d sessions", sessions)
+				}
+			}
+			b.ReportMetric(float64(server.Requests()["OPENDIR"])/float64(b.N), "listings/op")
 		})
 	}
 }

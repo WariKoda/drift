@@ -76,7 +76,7 @@ func TestFTPSWalkConnectionsResumeTheirOwnSessions(t *testing.T) {
 	}
 
 	found := 0
-	if err := client.WalkFiles("/site", func(string) error { found++; return nil }); err != nil {
+	if err := walkFiles(client, "/site", func(string) error { found++; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if found != 8 || server.AcceptedSessions() < 3 {

@@ -28,7 +28,7 @@ func TestListingNamesMustBeSinglePathComponents(t *testing.T) {
 			done := make(chan error, 1)
 			var walked []string
 			go func() {
-				done <- client.WalkFiles("/site/uploads", func(p string) error {
+				done <- walkFiles(client, "/site/uploads", func(p string) error {
 					walked = append(walked, p)
 					return nil
 				})

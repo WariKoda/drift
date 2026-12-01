@@ -220,12 +220,13 @@ func (w *loadWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// WalkFiles retains protocol-specific parallelism while observing empty directories.
-func (c *loadClient) WalkFiles(root string, fn func(string) error) error {
+// Walk counts every listing as progress, so a tree of empty directories does
+// not look like a stalled comparison.
+func (c *loadClient) Walk(root string, visit func([]fs.Listing) ([]string, error), _ func() error) error {
 	if err := context.Cause(c.activity.ctx); err != nil {
 		return err
 	}
-	return c.Client.WalkFilesWithActivity(root, fn, c.activity.checkpoint)
+	return c.Client.Walk(root, visit, c.activity.checkpoint)
 }
 
 func (a *loadActivity) walkLocal(root string, fn func(string) error) error {

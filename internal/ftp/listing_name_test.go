@@ -27,7 +27,7 @@ func TestListingNamesMustBeSinglePathComponents(t *testing.T) {
 				var err error
 				var walked []string
 				if operation == "walk" {
-					err = c.WalkFiles("/root", func(p string) error {
+					err = walkFiles(c, "/root", func(p string) error {
 						walked = append(walked, p)
 						return nil
 					})

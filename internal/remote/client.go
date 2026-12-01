@@ -29,10 +29,18 @@ type Client interface {
 	Open(path string) (io.ReadCloser, error)
 	ReadFile(path string) ([]byte, error)
 	Upload(remotePath string, src io.Reader) error
-	WalkFiles(root string, fn func(string) error) error
-	// WalkFilesWithActivity also reports visited directories, including empty ones.
-	// activity must be concurrency-safe and may return an error to stop the walk.
-	WalkFilesWithActivity(root string, fn func(string) error, activity func() error) error
+	// Walk lists root and the directories below it level by level, with the
+	// parallelism the protocol allows. After each level it calls visit with
+	// the listings, in the order the directories were given; visit returns
+	// the directories to list next, taken from the entries it received.
+	// Directories that are never synced are not listed even when visit names
+	// them, and symlinks are not followed. A directory that cannot be listed
+	// ends the walk with an error.
+	//
+	// activity may be nil. It is called for every listing, must be safe for
+	// concurrent use and may return an error to stop the walk. visit runs on
+	// one goroutine.
+	Walk(root string, visit func(level []fs.Listing) (next []string, err error), activity func() error) error
 	DeleteFile(path string) error
 	// Done closes when the connection is closed or its keep-alive monitor fails.
 	Done() <-chan struct{}

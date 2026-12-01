@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,10 @@ type diffLoadItem struct {
 	RemotePath string
 	Err        error
 	Compare    bool
+	// Remote and RemoteMissing carry what the remote walk already learned
+	// about RemotePath. Without either, the comparison asks the server.
+	Remote        os.FileInfo
+	RemoteMissing bool
 }
 
 // compareFunc receives a job index plus the connection that worker should use.
@@ -204,7 +209,11 @@ func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn re
 		if tracked, ok := workerConn.(*loadClient); ok {
 			activity = tracked.activity.checkpoint
 		}
-		result, diffErr := diff.CompareWithActivity(root, item.LocalPath, item.RemotePath, workerConn, activity)
+		var client diff.RemoteClient = workerConn
+		if item.Remote != nil || item.RemoteMissing {
+			client = knownRemote{Client: workerConn, path: item.RemotePath, info: item.Remote, missing: item.RemoteMissing}
+		}
+		result, diffErr := diff.CompareWithActivity(root, item.LocalPath, item.RemotePath, client, activity)
 		if diffErr != nil {
 			log.Error("diff compare failed", "local", item.LocalPath, "remote", item.RemotePath, "err", diffErr)
 		}

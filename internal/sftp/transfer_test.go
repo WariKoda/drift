@@ -145,3 +145,33 @@ func TestConcurrentUploadFailurePreservesTarget(t *testing.T) {
 	assertFileContent(t, target, "old content")
 	assertNoStagingFiles(t, remoteDir)
 }
+
+// An upload checks its directory once per connection. If the directory is
+// removed afterwards, the server refuses the staging file and the upload
+// creates the directory again.
+func TestUploadRecreatesDirectoryRemovedAfterFirstUpload(t *testing.T) {
+	client, server, remoteDir := connectTestServer(t)
+	dir := filepath.Join(remoteDir, "nested", "deep")
+	first := filepath.Join(dir, "first.txt")
+	if err := client.Upload(first, bytes.NewReader([]byte("first"))); err != nil {
+		t.Fatal(err)
+	}
+
+	server.ResetRequests()
+	if err := client.Upload(first, bytes.NewReader([]byte("again"))); err != nil {
+		t.Fatal(err)
+	}
+	if requests := server.Requests(); requests["STAT"] != 0 || requests["MKDIR"] != 0 {
+		t.Fatalf("second upload into a known directory sent %v", requests)
+	}
+
+	if err := os.RemoveAll(filepath.Join(remoteDir, "nested")); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(dir, "second.txt")
+	if err := client.Upload(second, bytes.NewReader([]byte("second"))); err != nil {
+		t.Fatalf("upload after the directory was removed: %v", err)
+	}
+	assertFileContent(t, second, "second")
+	assertNoStagingFiles(t, dir)
+}

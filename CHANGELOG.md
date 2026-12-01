@@ -12,6 +12,11 @@ All notable changes to this project will be documented in this file.
   round trip, and 24 files are compared at once instead of 8. With 20 ms per round
   trip, comparing 400 unchanged files took 5.6 s instead of 16.3 s, and comparing or
   uploading one 16 MiB file well under a second instead of 11 s
+- uploads check their target directory once per connection instead of once per file.
+  Over FTP every upload used to send one `MKD` per path component: 200 small uploads
+  five directories deep took 25.1 s instead of 48.8 s at 20 ms per round trip
+- scanning a local folder starts one Git process per directory level instead of one
+  per directory
 
 ## [0.3.1] - 2026-12-01
 

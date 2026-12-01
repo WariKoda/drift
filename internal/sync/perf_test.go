@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/WariKoda/drift/internal/fs"
+	"github.com/WariKoda/drift/internal/ftptest"
 	"github.com/WariKoda/drift/internal/remote"
 	"github.com/WariKoda/drift/internal/sshtest"
 	"github.com/WariKoda/drift/internal/tlstrust"
@@ -81,15 +82,15 @@ func TestRunSFTPUploadRequestBudget(t *testing.T) {
 	for _, count := range got {
 		total += count
 	}
-	// Directory STAT, target LSTAT, OPEN, WRITE, FSETSTAT, CLOSE and the rename.
-	if limit := 7 * len(measured); total > limit {
+	// Target LSTAT, OPEN, WRITE, FSETSTAT, CLOSE and the rename. The directory
+	// is known from the uploads before.
+	if limit := 6 * len(measured); total > limit {
 		t.Errorf("%d requests, budget %d", total, limit)
 	}
 }
 
-// BenchmarkRunUploads measures sync.Run over SFTP: many small files, where
-// round trips decide, and one large file, where throughput does. Run it with
-// -benchtime=1x.
+// BenchmarkRunUploads measures sync.Run: many small files, where round trips
+// decide, and one large file, where throughput does. Run it with -benchtime=1x.
 //
 //	go test ./internal/sync -run '^$' -bench BenchmarkRunUploads -benchtime=1x
 func BenchmarkRunUploads(b *testing.B) {
@@ -115,6 +116,27 @@ func BenchmarkRunUploads(b *testing.B) {
 						b.Fatalf("uploads: %+v", result)
 					}
 				}
+			})
+			b.Run(fmt.Sprintf("ftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
+				server := ftptest.Start(b, 1)
+				server.SetLatency(latency)
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				conn, err := remote.Connect(ctx, server.Host(b), nil, nil)
+				if err != nil {
+					b.Fatalf("connect: %v", err)
+				}
+				b.Cleanup(func() { _ = conn.Close() })
+				// A typical document root sits several directories deep.
+				root, items := perfUploads(b, "/var/www/site/releases/current", shape.count, shape.size)
+				b.SetBytes(int64(shape.count * shape.size))
+				b.ResetTimer()
+				for b.Loop() {
+					if result := Run(context.Background(), conn, root, items, nil); len(result.Completed) != len(items) {
+						b.Fatalf("uploads: %+v", result)
+					}
+				}
+				b.ReportMetric(float64(server.CommandCount("MKD"))/float64(b.N), "MKD/op")
 			})
 		}
 	}

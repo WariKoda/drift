@@ -38,6 +38,11 @@ type Client struct {
 	errMu     sync.RWMutex
 	err       error
 	closeErr  error // written during shutdown, read only after done closes
+
+	// dirs holds the directories an upload over this connection has created
+	// or found. Checking one costs a round trip per uploaded file otherwise.
+	dirMu sync.Mutex
+	dirs  map[string]struct{}
 }
 
 // Connect dials SSH and opens an SFTP subsystem session. hostKeys holds the
@@ -254,8 +259,13 @@ func readAll(f *pkgsftp.File) ([]byte, error) {
 // staged file has been written and closed successfully, and keeps its
 // permission bits. A target that is not a regular file is refused.
 func (c *Client) Upload(remotePath string, src io.Reader) error {
-	if err := c.ensureDir(path.Dir(remotePath)); err != nil {
-		return err
+	dir := path.Dir(remotePath)
+	known := c.knownDir(dir)
+	if !known {
+		if err := c.ensureDir(dir); err != nil {
+			return err
+		}
+		c.setKnownDir(dir, true)
 	}
 
 	var mode os.FileMode
@@ -276,6 +286,16 @@ func (c *Client) Upload(remotePath string, src io.Reader) error {
 	}
 	stagePath := path.Join(path.Dir(remotePath), stageBase)
 	dst, err := c.sftp.OpenFile(stagePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil && known && errors.Is(err, os.ErrNotExist) {
+		// Someone removed the directory after this connection saw it. The
+		// server refused to create the staging file, so nothing was written.
+		c.setKnownDir(dir, false)
+		if err := c.ensureDir(dir); err != nil {
+			return err
+		}
+		c.setKnownDir(dir, true)
+		dst, err = c.sftp.OpenFile(stagePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	}
 	if err != nil {
 		return fmt.Errorf("create staged remote file for %s: %w", remotePath, err)
 	}
@@ -317,6 +337,26 @@ func (c *Client) Upload(remotePath string, src io.Reader) error {
 	}
 	committed = true
 	return nil
+}
+
+func (c *Client) knownDir(dir string) bool {
+	c.dirMu.Lock()
+	defer c.dirMu.Unlock()
+	_, ok := c.dirs[dir]
+	return ok
+}
+
+func (c *Client) setKnownDir(dir string, known bool) {
+	c.dirMu.Lock()
+	defer c.dirMu.Unlock()
+	if !known {
+		delete(c.dirs, dir)
+		return
+	}
+	if c.dirs == nil {
+		c.dirs = map[string]struct{}{}
+	}
+	c.dirs[dir] = struct{}{}
 }
 
 // ensureDir creates remotePath and all missing parent directories.

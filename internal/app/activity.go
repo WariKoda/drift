@@ -232,42 +232,80 @@ func (a *loadActivity) walkLocal(root string, fn func(string) error) error {
 	return a.walkLocalScope(root, nil, true, nil, fn)
 }
 
+// walkLocalScope calls fn for every regular file below root. It walks level by
+// level and classifies all directories of a level together: one Git process
+// per level instead of one per directory. A directory is classified before it
+// is read, so an excluded one is never opened. Symlinks are not followed, and
+// the order of the calls carries no meaning.
 func (a *loadActivity) walkLocalScope(root string, classifier *fs.Classifier, includeIgnored bool, skippedDir func(string, fs.PathClass), fn func(string) error) error {
-	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if cause := context.Cause(a.ctx); cause != nil {
-			return cause
-		}
-		a.touch()
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if path == root {
-				return nil
-			}
-			class := fs.PathClass{}
-			if classifier != nil {
-				classes, classifyErr := classifier.ClassifyBatch(a.ctx, []fs.ClassifyCandidate{{Path: path, IsDir: true}})
-				if classifyErr != nil {
-					return classifyErr
-				}
-				class = classes[0]
-			}
-			if class.HardExcluded || fs.ShouldSkipDir(d.Name()) || (class.Ignored && !includeIgnored) {
-				if skippedDir != nil {
-					skippedDir(path, class)
-				}
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
-		}
+	if cause := context.Cause(a.ctx); cause != nil {
+		return cause
+	}
+	a.touch()
+	info, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		return fn(path)
-	})
+		return fn(root)
+	}
+	for level := []string{root}; len(level) > 0; {
+		var subdirs []string
+		for _, dir := range level {
+			if cause := context.Cause(a.ctx); cause != nil {
+				return cause
+			}
+			a.touch()
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				path := filepath.Join(dir, entry.Name())
+				if entry.IsDir() {
+					subdirs = append(subdirs, path)
+					continue
+				}
+				if cause := context.Cause(a.ctx); cause != nil {
+					return cause
+				}
+				a.touch()
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if !info.Mode().IsRegular() {
+					continue
+				}
+				if err := fn(path); err != nil {
+					return err
+				}
+			}
+		}
+		classes := make([]fs.PathClass, len(subdirs))
+		if classifier != nil && len(subdirs) > 0 {
+			candidates := make([]fs.ClassifyCandidate, len(subdirs))
+			for i, dir := range subdirs {
+				candidates[i] = fs.ClassifyCandidate{Path: dir, IsDir: true}
+			}
+			if classes, err = classifier.ClassifyBatch(a.ctx, candidates); err != nil {
+				return err
+			}
+		}
+		level = level[:0]
+		for i, dir := range subdirs {
+			class := classes[i]
+			if class.HardExcluded || fs.ShouldSkipDir(filepath.Base(dir)) || (class.Ignored && !includeIgnored) {
+				if skippedDir != nil {
+					skippedDir(dir, class)
+				}
+				continue
+			}
+			level = append(level, dir)
+		}
+	}
+	return nil
 }

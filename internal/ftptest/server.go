@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/WariKoda/drift/internal/config"
+	"github.com/WariKoda/drift/internal/nettest"
 )
 
 // Server is a real FTP server covering the commands drift sends during a
@@ -48,6 +49,7 @@ type Server struct {
 	requireReuse bool // refuse a data connection that negotiates a new TLS session
 	resumedData  int
 	freshData    int
+	latency      time.Duration // round trip for connections accepted from now on
 	wg           sync.WaitGroup
 }
 
@@ -133,6 +135,20 @@ func (s *Server) SetSendData(fn func(data net.Conn, content string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sendData = fn
+}
+
+// SetLatency delays control and data connections accepted from now on by one
+// roundTrip per request and answer; see nettest.Delay.
+func (s *Server) SetLatency(roundTrip time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latency = roundTrip
+}
+
+func (s *Server) delayed(conn net.Conn) net.Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nettest.Delay(conn, s.latency)
 }
 
 // RequireSessionReuse makes the server refuse a protected data connection
@@ -236,6 +252,7 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			return
 		}
+		conn = s.delayed(conn)
 		allowed := s.reserveSession()
 		s.wg.Add(1)
 		go func() {
@@ -383,6 +400,7 @@ func (s *Server) serve(conn net.Conn) {
 			if data, err = dataListener.Accept(); err != nil {
 				break
 			}
+			data = s.delayed(data)
 			if err = reply("150 opening data connection"); err == nil {
 				data, err = secureData(data)
 			}
@@ -490,6 +508,7 @@ func (s *Server) serve(conn net.Conn) {
 			if err != nil {
 				break
 			}
+			data = s.delayed(data)
 			if err = reply("150 opening data connection"); err == nil {
 				data, err = secureData(data)
 			}

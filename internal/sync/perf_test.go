@@ -1,0 +1,121 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/WariKoda/drift/internal/fs"
+	"github.com/WariKoda/drift/internal/remote"
+	"github.com/WariKoda/drift/internal/sshtest"
+	"github.com/WariKoda/drift/internal/tlstrust"
+)
+
+// perfUploads writes count files of size bytes into a fresh project and plans
+// their upload into remoteDir, spread over directories of ten files.
+func perfUploads(tb testing.TB, remoteDir string, count, size int) (*fs.Root, []Item) {
+	tb.Helper()
+	local := tb.TempDir()
+	content := bytes.Repeat([]byte("x"), size)
+	items := make([]Item, count)
+	for i := range items {
+		relative := filepath.Join(fmt.Sprintf("d%03d", i/10), fmt.Sprintf("f%03d.bin", i))
+		path := filepath.Join(local, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		items[i] = Item{LocalPath: path, RemotePath: filepath.ToSlash(filepath.Join(remoteDir, relative)), Decision: DecisionUpload}
+	}
+	root, err := fs.OpenRoot(local)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = root.Close() })
+	return root, items
+}
+
+func perfConnect(tb testing.TB, server *sshtest.Server) remote.Client {
+	tb.Helper()
+	trust := tlstrust.NewManager()
+	trust.HostKeys().Trust(server.Challenge())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := remote.Connect(ctx, server.Host(), trust, nil)
+	if err != nil {
+		tb.Fatalf("connect: %v", err)
+	}
+	tb.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// TestRunSFTPUploadRequestBudget pins the SFTP requests one small upload into
+// an existing directory costs. Each waits for its answer, so this is the number
+// of round trips per file. The limit is today's cost; lower it with every
+// improvement.
+func TestRunSFTPUploadRequestBudget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	remoteDir := t.TempDir()
+	server := sshtest.Start(t, remoteDir)
+	conn := perfConnect(t, server)
+	root, items := perfUploads(t, remoteDir, 20, 1024)
+	// The first upload creates the directories; measure the ones that follow.
+	if result := Run(context.Background(), conn, root, items[:10], nil); len(result.Completed) != 10 {
+		t.Fatalf("warm-up uploads: %+v", result)
+	}
+	server.ResetRequests()
+
+	measured := items[1:10] // same files again: targets and directory exist
+	if result := Run(context.Background(), conn, root, measured, nil); len(result.Completed) != len(measured) {
+		t.Fatalf("uploads: %+v", result)
+	}
+	got := server.Requests()
+	t.Logf("requests for %d uploads: %v", len(measured), got)
+	total := 0
+	for _, count := range got {
+		total += count
+	}
+	// Directory STAT, target LSTAT, OPEN, WRITE, FSETSTAT, CLOSE and the rename.
+	if limit := 7 * len(measured); total > limit {
+		t.Errorf("%d requests, budget %d", total, limit)
+	}
+}
+
+// BenchmarkRunUploads measures sync.Run over SFTP: many small files, where
+// round trips decide, and one large file, where throughput does. Run it with
+// -benchtime=1x.
+//
+//	go test ./internal/sync -run '^$' -bench BenchmarkRunUploads -benchtime=1x
+func BenchmarkRunUploads(b *testing.B) {
+	for _, shape := range []struct {
+		name        string
+		count, size int
+	}{
+		{"small=200x1KiB", 200, 1024},
+		{"large=1x16MiB", 1, 16 << 20},
+	} {
+		for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
+			b.Run(fmt.Sprintf("sftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
+				b.Setenv("HOME", b.TempDir())
+				remoteDir := b.TempDir()
+				server := sshtest.Start(b, remoteDir)
+				server.SetLatency(latency)
+				conn := perfConnect(b, server)
+				root, items := perfUploads(b, remoteDir, shape.count, shape.size)
+				b.SetBytes(int64(shape.count * shape.size))
+				b.ResetTimer()
+				for b.Loop() {
+					if result := Run(context.Background(), conn, root, items, nil); len(result.Completed) != len(items) {
+						b.Fatalf("uploads: %+v", result)
+					}
+				}
+			})
+		}
+	}
+}

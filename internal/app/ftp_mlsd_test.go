@@ -67,9 +67,10 @@ func TestLoadOverFTPWithMLSDTakesMetadataFromTheListings(t *testing.T) {
 	}
 	// The walk lists the root and src. An FTP listing may hide files, so the
 	// missing local-only file is still confirmed with the server: MLST and
-	// SIZE refuse it, then its own path and its parent are listed. No other
-	// file is asked about, and the three files on the server are read.
-	if sent["MLSD"] != 2+2 || sent["LIST"] != 0 || sent["MLST"] != 1 || sent["SIZE"] != 1 || sent["MDTM"] != 0 || sent["RETR"] != 3 {
+	// SIZE refuse it. That, with the walk's listing of src that does not
+	// name it, settles it without a further listing. No other file is
+	// asked about, and the three files on the server are read.
+	if sent["MLSD"] != 2 || sent["LIST"] != 0 || sent["MLST"] != 1 || sent["SIZE"] != 1 || sent["MDTM"] != 0 || sent["RETR"] != 3 {
 		t.Errorf("first comparison sent %v", sent)
 	}
 

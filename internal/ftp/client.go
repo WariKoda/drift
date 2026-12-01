@@ -58,6 +58,8 @@ type Client struct {
 	connecting    int           // extra connections being logged in
 	waiting       int           // operations waiting for a free connection
 	growthRefused bool          // the server refused a further login
+	listMu        sync.Mutex
+	listings      map[string]recentListing // by directory; see recentlyAbsent
 	dirMu         sync.Mutex
 	// dirs holds the directories an upload over this pool has created or
 	// used. Without it every upload sends one MKD per path component.
@@ -205,6 +207,15 @@ func (c *Client) stat(remotePath string) (os.FileInfo, error) {
 
 	size, err := c.conn.FileSize(remotePath)
 	if err != nil {
+		// The server refused the path. A listing of its directory without
+		// the name proves that it is missing; classifyMissing below would
+		// make that listing now. One made moments ago, by the walk that
+		// found the local file, is the same proof without two more data
+		// connections for every file that exists only locally.
+		var refused *textproto.Error
+		if errors.As(err, &refused) && refused.Code == ftplib.StatusFileUnavailable && c.pool().recentlyAbsent(remotePath) {
+			return nil, errors.Join(entryErr, err, fmt.Errorf("remote path %s: %w", remotePath, os.ErrNotExist))
+		}
 		entries, listErr := c.conn.List(remotePath)
 		if listErr != nil {
 			return nil, errors.Join(entryErr, err, c.classifyMissing(remotePath, listErr))
@@ -331,6 +342,7 @@ func (c *Client) listDir(remotePath string, classify bool) (entries []*fs.FileEn
 			Mode:    mode,
 		})
 	}
+	c.pool().rememberListing(remotePath, entries)
 	return entries, nil
 }
 

@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- drift remembers which files a comparison found equal and does not read them again
+  while their size and modification time stay the same on both sides. Before, every
+  pair of files with the same size was downloaded on every comparison, also after
+  each sync. The status line counts these files as "unchanged, not read again". At
+  20 ms per round trip, comparing 400 unchanged files a second time took 0.65 s
+  instead of 2.1 s. `R` in the diff reads every file again, for the rare change that
+  keeps both size and time. The memory is a cache under `drift/baseline/` in the user
+  cache directory and can be deleted at any time
+
 ### Changed
 
 - comparing and uploading over SFTP needs far fewer round trips on a slow connection.

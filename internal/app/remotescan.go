@@ -130,12 +130,14 @@ func (f listedFile) ModTime() time.Time { return f.entry.ModTime }
 func (f listedFile) IsDir() bool        { return false }
 func (f listedFile) Sys() any           { return nil }
 
-// knownRemote answers the Stat of one path from what the walk learned.
+// knownRemote answers the Stat of one path from what is already known about
+// it: the listing of the walk, or a Stat the comparison made itself.
 type knownRemote struct {
 	remote.Client
 	path    string
 	info    os.FileInfo
 	missing bool
+	err     error
 }
 
 func (k knownRemote) Stat(remotePath string) (os.FileInfo, error) {
@@ -145,5 +147,5 @@ func (k knownRemote) Stat(remotePath string) (os.FileInfo, error) {
 	if k.missing {
 		return nil, fmt.Errorf("remote path %s: %w", remotePath, os.ErrNotExist)
 	}
-	return k.info, nil
+	return k.info, k.err
 }

@@ -134,3 +134,28 @@ func TestScopeReloadReplacesALostConnection(t *testing.T) {
 		t.Fatal("reload left the lost connection open")
 	}
 }
+
+// Verification belongs to the comparison that asks for it. The baseline
+// directory comes from the program start and reaches every comparison.
+func TestScopeReloadVerifiesOnlyWhenAsked(t *testing.T) {
+	app := reloadTestApp(t)
+	t.Cleanup(func() { app.Close() })
+	cache := t.TempDir()
+	app.SetBaselineDir(cache)
+	host := *app.state.SelectedHost
+	if request := app.loadRequest(host, nil, nil); request.BaselineDir != cache || request.Options.Verify {
+		t.Fatalf("load request = %+v", request)
+	}
+
+	model, _ := app.Update(diffview.MsgScopeReloadRequested{Verify: true})
+	verifying := model.(App)
+	if request := verifying.loadRequest(host, nil, nil); !request.Options.Verify {
+		t.Fatal("the requested verification did not reach the comparison")
+	}
+	// The comparison has finished and the diff view is back; a sync follows.
+	verifying.state.Screen = ScreenDiffView
+	model, _ = verifying.Update(diffview.MsgScopeReloadRequested{})
+	if request := model.(App).loadRequest(host, nil, nil); request.Options.Verify {
+		t.Fatal("verification carried over to the next comparison")
+	}
+}

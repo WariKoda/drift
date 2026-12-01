@@ -37,6 +37,25 @@ and fixed exclusions. Press `i` to rebuild that comparison with all gitignored p
 included for this operation. drift reloads the rules and comparison; the setting does
 not change the global config.
 
+### Unchanged files
+
+A deployed file rarely has the same modification time as its local copy, so drift
+cannot tell from the times alone that two files are equal. The first comparison of a
+folder therefore reads every pair of files with the same size. drift remembers the
+pairs it found equal, with the size and modification time of both sides. The next
+comparison reads only pairs where one side shows a different size or time, and counts
+the rest in the status line as "unchanged, not read again".
+
+This is the quick check that `rsync` uses, applied to each side. It misses a change
+that keeps both the size and the modification time of a file. That is unlikely for an
+edit, but a deployment that resets every file to a fixed time does it on purpose.
+Press `R` in the diff to read every file again; the status line then says "every file
+read". What `R` finds also corrects what drift remembers.
+
+The memory is a cache in `~/.cache/drift/baseline/` on Linux and
+`~/Library/Caches/drift/baseline/` on macOS, one file per project and server. It only
+decides which files are read. Deleting it costs one full comparison.
+
 When a host or project has [path mappings](configuration.md#path-mappings), only files
 under a mapping can be synced.
 

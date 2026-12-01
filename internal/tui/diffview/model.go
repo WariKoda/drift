@@ -44,14 +44,16 @@ type MsgDiffError struct {
 	Err       error
 }
 
-// MsgScopeReloadRequested asks the root model to rebuild the comparison with
-// different recursive ignore handling.
+// MsgScopeReloadRequested asks the root model to rebuild the comparison,
+// possibly with different recursive ignore handling.
 type MsgScopeReloadRequested struct {
 	IncludeIgnored bool
-	Status         string
-	Errors         []syncpolicy.Failure
-	DeletedLocal   []string
-	DeletedRemote  []string
+	// Verify reads every pair again, also those remembered as equal.
+	Verify        bool
+	Status        string
+	Errors        []syncpolicy.Failure
+	DeletedLocal  []string
+	DeletedRemote []string
 }
 
 // MsgBulkSyncDone is sent when bulk sync has finished.

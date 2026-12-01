@@ -62,6 +62,7 @@ type App struct {
 	globalError   string
 	mouseEnabled  bool
 	images        *termimage.Output // nil or disabled: no inline images
+	baselineDir   string            // empty: comparisons remember nothing
 	trust         *tlstrust.Manager
 	certPrompt    *certtrust.Model
 	hostKeyPrompt *hostkeytrust.Model
@@ -263,16 +264,22 @@ func (a *App) abandonDiffRequest() {
 // the first retry after a certificate prompt.
 func (a App) loadRequest(host config.Host, conn remote.Client, required *tlstrust.Challenge) app.LoadRequest {
 	return app.LoadRequest{
-		Host:     host,
-		Config:   a.state.Config,
-		Local:    a.state.Selection,
-		Remote:   a.state.RemoteSelection,
-		Options:  a.state.ScopeOptions,
-		Conn:     conn,
-		Trust:    a.trust,
-		Required: required,
+		Host:        host,
+		Config:      a.state.Config,
+		Local:       a.state.Selection,
+		Remote:      a.state.RemoteSelection,
+		Options:     a.state.ScopeOptions,
+		Conn:        conn,
+		Trust:       a.trust,
+		Required:    required,
+		BaselineDir: a.baselineDir,
 	}
 }
+
+// SetBaselineDir sets where comparisons remember which files were equal, so
+// that the next one does not read unchanged files again. Without it every
+// comparison reads every pair.
+func (a *App) SetBaselineDir(dir string) { a.baselineDir = dir }
 
 // acceptsDiffResult reports whether a result with requestID belongs to the
 // request the app is still waiting for.
@@ -938,6 +945,8 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.state.ScopeOptions.IncludeIgnored = msg.IncludeIgnored
+		// Verification applies to the one comparison that asks for it.
+		a.state.ScopeOptions.Verify = msg.Verify
 		a.pendingDiffStatus = msg.Status
 		a.pendingDiffErrors = append([]internalsync.Failure(nil), msg.Errors...)
 		if a.state.Selection != nil {

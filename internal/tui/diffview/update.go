@@ -419,6 +419,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (next Model, cmd tea.Cmd) {
 			}
 		}
 
+	// ── Refresh and read every file, also those remembered as equal ────
+	case "R":
+		if !m.remoteBusy() && m.connectionError() == nil {
+			return m, func() tea.Msg {
+				return MsgScopeReloadRequested{IncludeIgnored: m.scopeOptions.IncludeIgnored, Verify: true}
+			}
+		}
+
 	case "e":
 		if len(m.syncErrors) > 0 {
 			m.showErrors = !m.showErrors

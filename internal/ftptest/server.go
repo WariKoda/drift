@@ -50,6 +50,7 @@ type Server struct {
 	resumedData  int
 	freshData    int
 	latency      time.Duration // round trip for connections accepted from now on
+	modTimes     map[string]time.Time
 	wg           sync.WaitGroup
 }
 
@@ -149,6 +150,22 @@ func (s *Server) delayed(conn net.Conn) net.Conn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return nettest.Delay(conn, s.latency)
+}
+
+// defaultModTime is what MDTM reports for a file without a time of its own.
+var defaultModTime = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// SetModTime gives remotePath a modification time and makes the server offer
+// MDTM from then on, to connections that log in afterwards; other files then
+// report a fixed time. Without it the server reports no times, like one that
+// lacks MDTM.
+func (s *Server) SetModTime(remotePath string, modTime time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.modTimes == nil {
+		s.modTimes = map[string]time.Time{}
+	}
+	s.modTimes[path.Clean(remotePath)] = modTime
 }
 
 // RequireSessionReuse makes the server refuse a protected data connection
@@ -432,7 +449,27 @@ func (s *Server) serve(conn net.Conn) {
 		case "PASS":
 			err = reply("230 logged in")
 		case "FEAT":
-			err = reply("500 features unavailable")
+			s.mu.Lock()
+			timed := s.modTimes != nil
+			s.mu.Unlock()
+			if timed {
+				err = reply("211-Features:\r\n MDTM\r\n211 End")
+			} else {
+				err = reply("500 features unavailable")
+			}
+		case "MDTM":
+			s.mu.Lock()
+			_, exists := s.files[path.Clean(argument)]
+			modTime, timed := s.modTimes[path.Clean(argument)]
+			s.mu.Unlock()
+			if !exists {
+				err = reply("550 file not found")
+				break
+			}
+			if !timed {
+				modTime = defaultModTime
+			}
+			err = reply("213 %s", modTime.UTC().Format("20060102150405"))
 		case "TYPE":
 			err = reply("200 transfer type set")
 		case "NOOP":

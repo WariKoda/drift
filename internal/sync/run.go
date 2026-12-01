@@ -75,7 +75,12 @@ func Run(ctx context.Context, conn remote.Client, root *fs.Root, items []Item, p
 			continue
 		}
 		err = OperationError(conn, err)
-		if ctx.Err() != nil {
+		// Canceling closes the connection under a running item, so its
+		// failure then says nothing about the item. A connection that failed
+		// on its own is different: whoever watches it cancels the run as soon
+		// as the loss shows, often before the item returns, and the item's
+		// outcome is unknown either way. Close leaves Err nil, a loss sets it.
+		if ctx.Err() != nil && (err == nil || conn.Err() == nil) {
 			if err == nil {
 				result.Completed = append(result.Completed, i)
 				prog.Inc()

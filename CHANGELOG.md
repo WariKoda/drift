@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+Comparing and syncing wait far less on a slow connection: drift sends fewer requests,
+runs several transfers at once and does not read files again that it already found
+equal. The entries give the measurements at 20 ms per round trip.
+
 ### Added
 
 - drift remembers which files a comparison found equal and does not read them again

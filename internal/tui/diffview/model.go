@@ -148,6 +148,7 @@ func nextDir(cur SyncDir, s *diff.Session) SyncDir {
 type commandLifetime struct {
 	mu      stdsync.Mutex
 	closed  bool
+	active  int // commands between admission and return; guarded by mu
 	running stdsync.WaitGroup
 }
 
@@ -298,8 +299,14 @@ func (m Model) trackCommand(cmd tea.Cmd) tea.Cmd {
 			return nil
 		}
 		wait.running.Add(1)
+		wait.active++
 		wait.mu.Unlock()
-		defer wait.running.Done()
+		defer func() {
+			wait.mu.Lock()
+			wait.active--
+			wait.mu.Unlock()
+			wait.running.Done()
+		}()
 		if tracker != nil && conn != nil {
 			detach := remote.CloseOnContextDone(tracker.Context(), conn)
 			defer detach()
@@ -345,6 +352,19 @@ func (m Model) connectionError() error {
 // Close detaches ownership and cancels pending work immediately. Network close
 // may wait for an active operation, so resource cleanup belongs in the command.
 func (m *Model) Close() tea.Cmd {
+	_, cmd := m.detach(false)
+	return cmd
+}
+
+// Release detaches the model like Close, but leaves the connection open and
+// returns it for the comparison that replaces this one, which saves a login.
+// A connection that has failed, or that a command of this model still uses, is
+// closed as in Close; Release then returns nil and the caller connects again.
+func (m *Model) Release() (remote.Client, tea.Cmd) {
+	return m.detach(m.activityTracker == nil && m.connectionError() == nil)
+}
+
+func (m *Model) detach(keepConn bool) (remote.Client, tea.Cmd) {
 	freeImages := m.dropImages()
 	if m.decoration != nil {
 		m.decoration.cancel()
@@ -355,6 +375,9 @@ func (m *Model) Close() tea.Cmd {
 	if wait != nil {
 		wait.mu.Lock()
 		wait.closed = true
+		// A running command may block on the connection until it is closed,
+		// and no further command is admitted from here on.
+		keepConn = keepConn && wait.active == 0
 		wait.mu.Unlock()
 	}
 	m.conn, m.root = nil, nil
@@ -363,9 +386,13 @@ func (m *Model) Close() tea.Cmd {
 	m.syncProgress = nil
 	m.finishActivity()
 	if conn == nil && root == nil {
-		return freeImages
+		return nil, freeImages
 	}
-	return tea.Batch(freeImages, func() tea.Msg {
+	var kept remote.Client
+	if keepConn {
+		kept, conn = conn, nil
+	}
+	return kept, tea.Batch(freeImages, func() tea.Msg {
 		if conn != nil {
 			log.Info("remote disconnect", "host", host)
 			if err := conn.Close(); err != nil {

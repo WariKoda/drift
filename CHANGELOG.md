@@ -17,6 +17,8 @@ All notable changes to this project will be documented in this file.
   five directories deep took 25.1 s instead of 48.8 s at 20 ms per round trip
 - scanning a local folder starts one Git process per directory level instead of one
   per directory
+- the comparison after a sync or a refresh keeps the open connection instead of
+  logging in again. After a connection loss it still reconnects
 
 ## [0.3.1] - 2026-12-01
 

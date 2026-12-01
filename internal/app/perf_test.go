@@ -13,6 +13,7 @@ import (
 	"github.com/WariKoda/drift/internal/fs"
 	"github.com/WariKoda/drift/internal/ftptest"
 	"github.com/WariKoda/drift/internal/progress"
+	"github.com/WariKoda/drift/internal/remote"
 	"github.com/WariKoda/drift/internal/sshtest"
 	"github.com/WariKoda/drift/internal/tlstrust"
 )
@@ -306,5 +307,63 @@ func TestLoadStatsMarkedRemoteFileTwice(t *testing.T) {
 	}
 	if stats := server.Requests()["STAT"]; stats > 2*tree.files() {
 		t.Errorf("%d STAT requests for %d marked files, budget %d", stats, tree.files(), 2*tree.files())
+	}
+}
+
+// BenchmarkReload measures the comparison after a sync of a tiny project,
+// where logging in is most of the work: once with a new connection, as the
+// reload used to run, and once on the connection the diff view hands over.
+//
+//	go test ./internal/app -run '^$' -bench BenchmarkReload -benchtime=3x
+func BenchmarkReload(b *testing.B) {
+	const latency = 20 * time.Millisecond
+	tree := perfTree{dirs: 1, filesPerDir: 1, fileSize: 1024}
+	load := func(b *testing.B, host config.Host, local string, trust *tlstrust.Manager, conn remote.Client) remote.Client {
+		tracker := progress.NewTracker("Connecting…")
+		loaded, err := Load(tracker.Context(), LoadRequest{
+			Host:        host,
+			Config:      &config.MergedConfig{ProjectRoot: local},
+			Local:       perfSelection(local),
+			Conn:        conn,
+			Trust:       trust,
+			IdleTimeout: time.Minute,
+		}, tracker)
+		if err != nil {
+			b.Fatalf("load: %v", err)
+		}
+		if err := loaded.Root.Close(); err != nil {
+			b.Fatal(err)
+		}
+		return loaded.Conn
+	}
+	reload := func(b *testing.B, host config.Host, local string, trust *tlstrust.Manager, keep bool) {
+		// The first comparison connects in either mode and is not measured.
+		conn := load(b, host, local, trust, nil)
+		b.Cleanup(func() { _ = conn.Close() })
+		b.ResetTimer()
+		for b.Loop() {
+			if !keep {
+				if err := conn.Close(); err != nil {
+					b.Fatal(err)
+				}
+				conn = nil
+			}
+			conn = load(b, host, local, trust, conn)
+		}
+	}
+	for _, mode := range []struct {
+		name string
+		keep bool
+	}{{"new connection", false}, {"kept connection", true}} {
+		b.Run("sftp/"+mode.name, func(b *testing.B) {
+			server, local, trust := perfSFTP(b, tree)
+			server.SetLatency(latency)
+			reload(b, server.Host(), local, trust, mode.keep)
+		})
+		b.Run("ftp/"+mode.name, func(b *testing.B) {
+			server, local := perfFTP(b, tree)
+			server.SetLatency(latency)
+			reload(b, server.Host(b), local, nil, mode.keep)
+		})
 	}
 }

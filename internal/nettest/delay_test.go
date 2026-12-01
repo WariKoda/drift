@@ -1,7 +1,14 @@
 package nettest
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -118,4 +125,43 @@ func TestDelayWithoutLatencyReturnsTheConnection(t *testing.T) {
 	if Delay(server, 0) != server {
 		t.Fatal("zero latency wrapped the connection")
 	}
+}
+
+// A TLS connection sends its closing alert and then sets a write deadline in
+// the past. Everything written before Close still has to arrive: an FTPS data
+// connection ends exactly like this after the last byte of a file.
+func TestDelayDeliversDataWrittenBeforeATLSClose(t *testing.T) {
+	client, server := delayedPair(t, 40*time.Millisecond)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+	certificate := testCertificate(t)
+	go func() {
+		secured := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{certificate}})
+		if _, err := secured.Write(payload); err == nil {
+			_ = secured.Close()
+		}
+	}()
+
+	secured := tls.Client(client, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // loopback test certificate
+	got, err := io.ReadAll(secured)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("read %d of %d bytes, %v", len(got), len(payload), err)
+	}
+}
+
+func testCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }

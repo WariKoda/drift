@@ -18,7 +18,10 @@ import (
 // from pipelining. Connection setup is not delayed.
 //
 // Close delivers everything written before it and then closes conn. The
-// returned connection ignores read deadlines.
+// returned connection ignores deadlines. A deadline on conn would apply to
+// the moment a delayed byte is finally sent, not to the Write that queued it:
+// crypto/tls sets a write deadline in the past right after its closing alert,
+// which would cut off everything still waiting.
 func Delay(conn net.Conn, roundTrip time.Duration) net.Conn {
 	if roundTrip <= 0 {
 		return conn
@@ -162,6 +165,10 @@ func (d *delayConn) send() {
 		}
 	}
 }
+
+func (d *delayConn) SetDeadline(time.Time) error      { return nil }
+func (d *delayConn) SetReadDeadline(time.Time) error  { return nil }
+func (d *delayConn) SetWriteDeadline(time.Time) error { return nil }
 
 func (d *delayConn) Close() error {
 	d.closing.Do(func() {

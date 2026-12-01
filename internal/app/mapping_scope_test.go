@@ -117,9 +117,9 @@ func TestLoadLocalMappingSelectionFindsRemoteOnlyFiles(t *testing.T) {
 			if !localSeen || len(want) != 0 {
 				t.Fatalf("local file seen = %t, missing remote files = %v", localSeen, want)
 			}
-			// Stat probes the missing local.txt counterpart with a LIST of the
-			// file and its parent, in addition to the directory walks.
-			if got, want := server.CommandCount("LIST"), tc.wantListings+2; got != want {
+			// Only the directory walks list. The missing counterpart of
+			// local.txt is settled by the walk's listing of its directory.
+			if got, want := server.CommandCount("LIST"), tc.wantListings; got != want {
 				t.Fatalf("remote listings = %d, want %d without overlapping walks", got, want)
 			}
 		})

@@ -493,3 +493,38 @@ func BenchmarkLoadRemembered(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkLoadLocalOnly measures the comparison before a first deployment:
+// every file exists locally and none on the server.
+//
+//	go test ./internal/app -run '^$' -bench BenchmarkLoadLocalOnly -benchtime=1x
+func BenchmarkLoadLocalOnly(b *testing.B) {
+	const latency = 20 * time.Millisecond
+	tree := perfTree{dirs: 20, filesPerDir: 10, fileSize: 1024}
+	nothing := perfTree{}
+	compare := func(b *testing.B, host config.Host, local string, trust *tlstrust.Manager) {
+		for b.Loop() {
+			if sessions := perfLoad(b, host, local, trust); sessions != tree.files() {
+				b.Fatalf("%d sessions, want %d local-only files", sessions, tree.files())
+			}
+		}
+	}
+	b.Run("sftp", func(b *testing.B) {
+		server, _, trust := perfSFTP(b, nothing)
+		server.SetLatency(latency)
+		compare(b, server.Host(), perfProject(b, tree), trust)
+		b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
+	})
+	for _, protocol := range ftpProtocols {
+		b.Run(protocol.name, func(b *testing.B) {
+			server, _, trust := perfFTP(b, nothing, protocol.secure)
+			server.SetLatency(latency)
+			compare(b, server.Host(b), perfProject(b, tree), trust)
+			commands := 0
+			for _, command := range []string{"MLST", "SIZE", "MLSD", "LIST"} {
+				commands += server.CommandCount(command)
+			}
+			b.ReportMetric(float64(commands)/float64(b.N), "probes/op")
+		})
+	}
+}

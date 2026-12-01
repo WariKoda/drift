@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path"
 	"time"
 
+	"github.com/WariKoda/drift/internal/fs"
 	"github.com/WariKoda/drift/internal/log"
 	"github.com/WariKoda/drift/internal/tlstrust"
 )
@@ -190,5 +192,54 @@ func (c *Client) closeIfIdle() {
 	c.releaseOperation()
 	if idle < c.idleAfter {
 		c.closeWhenIdle()
+	}
+}
+
+// recentListing is what a directory listing named, and when.
+type recentListing struct {
+	names map[string]struct{}
+	at    time.Time
+}
+
+// listingTrust is how long a listing counts as recent. A comparison of a
+// large project asks about its last file minutes after the walk listed that
+// file's directory. A listing is only consulted after the server has refused
+// a path, never to claim that a file exists.
+const listingTrust = 10 * time.Minute
+
+// maxRecentListings bounds the memory of a long session.
+const maxRecentListings = 8192
+
+func (c *Client) rememberListing(dir string, entries []*fs.FileEntry) {
+	names := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		names[entry.Name] = struct{}{}
+	}
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	if c.listings == nil || len(c.listings) >= maxRecentListings {
+		c.listings = map[string]recentListing{}
+	}
+	c.listings[path.Clean(dir)] = recentListing{names: names, at: time.Now()}
+}
+
+// recentlyAbsent reports whether a recent listing proves that remotePath does
+// not exist: the nearest listed directory above it does not name the next
+// path component. A directory that is named but was not listed itself proves
+// nothing about what it holds.
+func (c *Client) recentlyAbsent(remotePath string) bool {
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	now := time.Now()
+	for current := path.Clean(remotePath); ; {
+		parent := path.Dir(current)
+		if current == "." || path.Base(current) == ".." || parent == current {
+			return false
+		}
+		if listing, ok := c.listings[parent]; ok && now.Sub(listing.at) < listingTrust {
+			_, named := listing.names[path.Base(current)]
+			return !named
+		}
+		current = parent
 	}
 }

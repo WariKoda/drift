@@ -46,6 +46,10 @@ All notable changes to this project will be documented in this file.
   for each, and a further connection closes again after 15 seconds without use. A
   server that refuses a further login is used with the connections there are. Losing
   any of the connections during a transfer ends the session
+- over FTP and FTPS a file that exists only locally is settled by the listing the scan
+  already made, instead of two further listings for each such file. Comparing 200
+  new files before a first deployment took 2.5 s instead of 11.5 s over FTPS at 20 ms
+  per round trip
 - a sync over SFTP transfers up to 16 files at once instead of one after the other:
   200 small uploads took 2.0 s instead of 21.6 s at 20 ms per round trip. After a
   cancellation or a lost connection no further file starts; files already in

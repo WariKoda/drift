@@ -15,6 +15,13 @@ All notable changes to this project will be documented in this file.
   comparison is reported as an error, not as a difference. Remote editing checks its
   working copy the same way. Each download and each FTP upload costs one more request
 
+### Fixed
+
+- FTPS now works with servers that require a data connection to reuse the TLS session
+  of its control connection. vsftpd and ProFTPD do so in their default configuration
+  and answered every listing and transfer with an error such as "522 SSL connection
+  failed: session reuse required". An upload over FTPS also needs one round trip less
+
 ## [0.3.0] - 2026-11-25
 
 The first SFTP connection to a host that `~/.ssh/known_hosts` does not list now stops

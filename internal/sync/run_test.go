@@ -124,6 +124,71 @@ func TestRunLeavesTargetIntactWhenConnectionDropsBeforeRename(t *testing.T) {
 	}
 }
 
+// The diff view cancels a sync as soon as the connection reports its loss,
+// which is usually before the upload on it returns. The upload must still
+// appear as a failure with an unknown outcome.
+func TestRunReportsUnknownOutcomeWhenLossCancelsTheRun(t *testing.T) {
+	server := ftptest.Start(t, 1)
+	server.AddFile("/file", "old")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.SetDropCommand(func(command, _ string) bool {
+		if command != "RNFR" {
+			return false
+		}
+		cancel()
+		return true
+	})
+	conn := connect(t, server.Host(t))
+	dir, root := openRoot(t)
+	local := filepath.Join(dir, "file")
+	if err := os.WriteFile(local, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result := Run(ctx, conn, root, []Item{{LocalPath: local, RemotePath: "/file", Decision: DecisionUpload}}, nil)
+
+	if len(result.Completed) != 0 || len(result.Failures) != 1 {
+		t.Fatalf("result = %+v, want one failed upload", result)
+	}
+	if failure := result.Failures[0]; failure.Operation != "upload" || !strings.Contains(failure.Err.Error(), "outcome unknown") {
+		t.Fatalf("failure = %+v, want an upload with an unknown outcome", failure)
+	}
+	if !errors.Is(result.Err, context.Canceled) {
+		t.Fatalf("run error = %v, want the cancellation", result.Err)
+	}
+}
+
+// A cancellation by the user closes the connection under the running upload.
+// That failure is the cancellation's own doing and is not reported.
+func TestRunReportsNoFailureWhenCancellationClosesTheConnection(t *testing.T) {
+	server := ftptest.Start(t, 1)
+	server.AddFile("/file", "old")
+	conn := connect(t, server.Host(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	detach := remote.CloseOnContextDone(ctx, conn)
+	defer detach()
+	server.SetDropCommand(func(command, _ string) bool {
+		if command == "RNFR" {
+			cancel()
+			<-conn.Done()
+		}
+		return false
+	})
+	dir, root := openRoot(t)
+	local := filepath.Join(dir, "file")
+	if err := os.WriteFile(local, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result := Run(ctx, conn, root, []Item{{LocalPath: local, RemotePath: "/file", Decision: DecisionUpload}}, nil)
+
+	if len(result.Completed) != 0 || len(result.Failures) != 0 || !errors.Is(result.Err, context.Canceled) {
+		t.Fatalf("result = %+v, want a cancelled run without a failure", result)
+	}
+}
+
 func TestRunDoesNotTouchFailedConnection(t *testing.T) {
 	server := ftptest.Start(t, 1)
 	server.AddFile("/file", "content")

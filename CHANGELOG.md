@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
   of its control connection. vsftpd and ProFTPD do so in their default configuration
   and answered every listing and transfer with an error such as "522 SSL connection
   failed: session reuse required". An upload over FTPS also needs one round trip less
+- a transfer that was running when the connection was lost is listed among the sync
+  errors again, marked "outcome unknown". The loss cancels the sync, and drift used
+  to drop the error of the interrupted transfer with it, so nothing said that the
+  file may or may not have arrived
 
 ## [0.3.0] - 2026-11-25
 

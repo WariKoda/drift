@@ -90,7 +90,8 @@ func (s *Session) prepare(ctx context.Context, conn remote.Client) error {
 	}
 	detach := remote.CloseOnContextDone(ctx, conn)
 	defer detach()
-	if _, err := s.remoteInfo(conn); err != nil {
+	info, err := s.remoteInfo(conn)
+	if err != nil {
 		return err
 	}
 	if s.root == nil {
@@ -137,7 +138,7 @@ func (s *Session) prepare(ctx context.Context, conn remote.Client) error {
 		}
 		s.file = filepath.Join(s.dir, path.Base(s.request.RemotePath))
 	}
-	return s.download(ctx, conn)
+	return s.download(ctx, conn, info.Size())
 }
 
 func (s *Session) checkScope(ctx context.Context) error {
@@ -196,11 +197,15 @@ func (s *Session) remoteInfo(conn remote.Client) (os.FileInfo, error) {
 	return info, nil
 }
 
-func (s *Session) download(ctx context.Context, conn remote.Client) error {
+// download fetches the remote file into the working copy. size is what the
+// server reports for it: a copy cut short on the way would be edited and
+// saved back over the complete file.
+func (s *Session) download(ctx context.Context, conn remote.Client, size int64) error {
 	src, err := conn.Open(s.request.RemotePath)
 	if err != nil {
 		return err
 	}
+	src = remote.Exact(src, s.request.RemotePath, size)
 	if err := s.root.WriteAtomic(s.file, &limitedSource{ReadCloser: src}); err != nil {
 		return err
 	}
@@ -306,6 +311,7 @@ func (s *Session) review(ctx context.Context, conn remote.Client) Result {
 		result.Err = err
 		return result
 	}
+	src = remote.Exact(src, s.request.RemotePath, info.Size())
 	data, readErr := readBounded(src)
 	result.Err = errors.Join(readErr, src.Close(), connectionError(ctx, conn))
 	if result.Err != nil {
@@ -385,9 +391,10 @@ func (s *Session) Reload(ctx context.Context, conn remote.Client) Result {
 	}
 	if err == nil {
 		detach := remote.CloseOnContextDone(ctx, conn)
-		_, err = s.remoteInfo(conn)
+		var info os.FileInfo
+		info, err = s.remoteInfo(conn)
 		if err == nil {
-			err = s.download(ctx, conn)
+			err = s.download(ctx, conn, info.Size())
 		}
 		detach()
 	}

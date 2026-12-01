@@ -154,13 +154,19 @@ func uploadFile(conn remote.Client, root *fs.Root, localPath, remotePath string)
 
 // downloadFile writes the remote file at remotePath to localPath inside the
 // project root. WriteAtomic closes the remote stream, so a transfer that only
-// fails on close never reaches the target file.
+// fails on close never reaches the target file. Neither does one that ends
+// before the size the server reports: over FTP nothing else proves that the
+// stream ended where the file ends.
 func downloadFile(conn remote.Client, root *fs.Root, remotePath, localPath string) error {
+	info, err := conn.Stat(remotePath)
+	if err != nil {
+		return fmt.Errorf("stat remote %s: %w", remotePath, err)
+	}
 	src, err := conn.Open(remotePath)
 	if err != nil {
 		return fmt.Errorf("open remote %s: %w", remotePath, err)
 	}
-	if err := root.WriteAtomic(localPath, src); err != nil {
+	if err := root.WriteAtomic(localPath, remote.Exact(src, remotePath, info.Size())); err != nil {
 		return fmt.Errorf("download %s to %s: %w", remotePath, localPath, err)
 	}
 	return nil

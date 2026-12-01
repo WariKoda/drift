@@ -534,6 +534,7 @@ type keepAliveServer struct {
 	connections  map[net.Conn]struct{}
 	dataAccepted atomic.Int32
 	logins       atomic.Int32
+	stored       sync.Map // path of an uploaded file → its size as int64
 }
 
 func startKeepAliveServer(t *testing.T, options keepAliveServerOptions) *keepAliveServer {
@@ -739,8 +740,10 @@ func (s *keepAliveServer) serve(raw net.Conn) {
 		case "SIZE":
 			if s.options.sizeError != "" {
 				reply(s.options.sizeError)
+			} else if size, uploaded := s.stored.Load(argument); uploaded {
+				reply(fmt.Sprintf("213 %d", size))
 			} else {
-				reply("213 7")
+				reply("213 7") // the size of "payload", which RETR sends
 			}
 		case "MDTM":
 			if s.options.mdtm == "eof" {
@@ -805,7 +808,9 @@ func (s *keepAliveServer) serve(raw net.Conn) {
 			}
 			switch command {
 			case "STOR":
-				_, err = io.Copy(io.Discard, stream)
+				var received int64
+				received, err = io.Copy(io.Discard, stream)
+				s.stored.Store(argument, received)
 			case "RETR":
 				_, err = io.WriteString(stream, "payload")
 			case "MLSD":

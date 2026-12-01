@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/WariKoda/drift/internal/remote"
 )
 
 func TestCompletionRetainsBytesChangedAfterUpload(t *testing.T) {
@@ -139,8 +141,10 @@ func TestDownloadLimitAlsoChecksActualStream(t *testing.T) {
 		_, err := data.Write([]byte(strings.Repeat("x", MaxBytes+1)))
 		return err
 	})
+	// The stream does not match the size the server advertised, which is
+	// refused at the first byte too many, long before the size limit.
 	result := s.Prepare(context.Background(), conn)
-	if !errors.Is(result.Err, ErrTooLarge) {
+	if !errors.Is(result.Err, remote.ErrSizeMismatch) {
 		t.Fatalf("oversized stream = %+v", result)
 	}
 	if _, err := os.Stat(s.file); !os.IsNotExist(err) {

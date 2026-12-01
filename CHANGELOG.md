@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- a transfer over FTP or FTPS that was cut short on the way is no longer taken as
+  complete. FTP marks the end of a file only by closing the data connection, and a
+  TLS stream that stops without its closing alert still reads as a clean end. drift
+  now compares what arrived with the size the server reports over the control
+  connection. A shortened download leaves the local file as it was, a shortened
+  upload is removed before it replaces its target, and a shortened read during a
+  comparison is reported as an error, not as a difference. Remote editing checks its
+  working copy the same way. Each download and each FTP upload costs one more request
+
 ## [0.3.0] - 2026-11-25
 
 The first SFTP connection to a host that `~/.ssh/known_hosts` does not list now stops

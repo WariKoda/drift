@@ -24,8 +24,11 @@ const (
 	// maxDiffLoadWorkers caps concurrency for SFTP, where every worker shares
 	// the single SFTP client. pkg/sftp pipelines concurrent requests over one
 	// connection, so extra workers hide per-request round-trip latency — the
-	// dominant cost when comparing many small files.
-	maxDiffLoadWorkers = 8
+	// dominant cost when comparing many small files. At 20 ms per round trip,
+	// comparing 400 files took 5.3 s with 8 workers, 1.9 s with 24 and 1.1 s
+	// with 48. Each worker can hold both sides of a 2 MiB text file, so the cap
+	// also bounds memory.
+	maxDiffLoadWorkers = 24
 	// maxFTPDiffLoadWorkers caps concurrency for FTP, where every worker beyond
 	// the first opens its own connection. Connection setup is expensive and
 	// servers commonly limit concurrent logins, so this stays low.

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- comparing and uploading over SFTP needs far fewer round trips on a slow connection.
+  A small file is read with two requests instead of up to thirteen, large files are
+  compared and uploaded with many requests in flight instead of one 32 KiB packet per
+  round trip, and 24 files are compared at once instead of 8. With 20 ms per round
+  trip, comparing 400 unchanged files took 5.6 s instead of 16.3 s, and comparing or
+  uploading one 16 MiB file well under a second instead of 11 s
+
 ## [0.3.1] - 2026-12-01
 
 ### Security

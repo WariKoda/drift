@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -139,13 +140,35 @@ func (c *loadClient) Open(path string) (io.ReadCloser, error) {
 	return &loadReader{ReadCloser: r, activity: c.activity}, nil
 }
 
+// firstRead is the largest read an SFTP client sends as a single request.
+const firstRead = 32 * 1024
+
+// ReadFile reads through the tracked reader so a long transfer keeps reporting
+// progress. Over SFTP every Read waits one round trip, and io.ReadAll starts
+// with a 512-byte buffer: one full-packet read returns most source files
+// whole, and larger ones continue with the reader's pipelined WriteTo.
 func (c *loadClient) ReadFile(path string) ([]byte, error) {
 	r, err := c.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	data, readErr := io.ReadAll(r)
+	data, readErr := readAllTracked(r)
 	return data, errors.Join(readErr, r.Close())
+}
+
+func readAllTracked(r io.Reader) ([]byte, error) {
+	first := make([]byte, firstRead)
+	n, err := io.ReadFull(r, first)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		// Copy, so a small file does not keep the whole packet buffer alive.
+		return append([]byte(nil), first[:n]...), nil
+	}
+	if err != nil {
+		return first[:n], err
+	}
+	rest := bytes.NewBuffer(first)
+	_, err = io.Copy(rest, r)
+	return rest.Bytes(), err
 }
 
 type loadReader struct {
@@ -160,6 +183,39 @@ func (r *loadReader) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	if n > 0 {
 		r.activity.touch()
+	}
+	return n, err
+}
+
+// WriteTo keeps the bulk transfer of the wrapped reader. pkg/sftp sends many
+// read requests at once there; through Read alone, io.Copy would fetch one
+// 32 KiB packet per round trip. Readers without WriteTo are copied as before.
+func (r *loadReader) WriteTo(w io.Writer) (int64, error) {
+	if err := context.Cause(r.activity.ctx); err != nil {
+		return 0, err
+	}
+	source, ok := r.ReadCloser.(io.WriterTo)
+	if !ok {
+		// Hide WriteTo from io.Copy, which would call this method again.
+		return io.Copy(w, struct{ io.Reader }{r})
+	}
+	return source.WriteTo(&loadWriter{Writer: w, activity: r.activity})
+}
+
+// loadWriter reports every delivered chunk and stops a transfer whose
+// comparison was canceled or timed out.
+type loadWriter struct {
+	io.Writer
+	activity *loadActivity
+}
+
+func (w *loadWriter) Write(p []byte) (int, error) {
+	if err := context.Cause(w.activity.ctx); err != nil {
+		return 0, err
+	}
+	n, err := w.Writer.Write(p)
+	if n > 0 {
+		w.activity.touch()
 	}
 	return n, err
 }

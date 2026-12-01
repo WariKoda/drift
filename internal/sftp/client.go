@@ -2,6 +2,7 @@
 package sftp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -102,7 +103,10 @@ func connect(ctx context.Context, host config.Host, hostKeys *ssh.SessionHostKey
 	}
 	sshConn := gossh.NewClient(sshC, chans, reqs)
 
-	sftpSession, err := pkgsftp.NewClient(sshConn)
+	// Without concurrent writes an upload sends one 32 KiB packet per round
+	// trip. The library warns that a failed concurrent write can leave a hole
+	// in the target; Upload writes a staging file and removes it on any error.
+	sftpSession, err := pkgsftp.NewClient(sshConn, pkgsftp.UseConcurrentWrites(true))
 	if err != nil {
 		sshConn.Close()
 		return nil, fmt.Errorf("open SFTP session: %w", err)
@@ -211,15 +215,38 @@ func (c *Client) Open(remotePath string) (io.ReadCloser, error) {
 	return f, nil
 }
 
+// firstRead is the largest read pkg/sftp sends as a single request.
+const firstRead = 32 * 1024
+
 // ReadFile reads the full content of a remote file.
+//
+// Every request waits one round trip for its answer. io.ReadAll starts with a
+// 512-byte buffer and grows it step by step, which costs ten requests for a
+// 10 KiB file. One request for a full packet returns most source files whole;
+// larger files continue with WriteTo, which pipelines its requests.
 func (c *Client) ReadFile(remotePath string) ([]byte, error) {
-	f, err := c.Open(remotePath)
+	f, err := c.sftp.Open(remotePath)
 	if err != nil {
 		return nil, err
 	}
-	data, readErr := io.ReadAll(f)
+	data, readErr := readAll(f)
 	closeErr := f.Close()
 	return data, errors.Join(readErr, closeErr)
+}
+
+func readAll(f *pkgsftp.File) ([]byte, error) {
+	first := make([]byte, firstRead)
+	n, err := io.ReadFull(f, first)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		// Copy, so a small file does not keep the whole packet buffer alive.
+		return append([]byte(nil), first[:n]...), nil
+	}
+	if err != nil {
+		return first[:n], err
+	}
+	rest := bytes.NewBuffer(first)
+	_, err = f.WriteTo(rest)
+	return rest.Bytes(), err
 }
 
 // Upload atomically writes everything src yields to a remote path, creating

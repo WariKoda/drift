@@ -273,3 +273,25 @@ func TestLineDiffDropsCarriageReturns(t *testing.T) {
 		}
 	}
 }
+
+// After a deployment most files have equal content and different modification
+// times. They need no line diff, and the result must not report one.
+func TestCompare_EqualTextWithDifferentTimesHasNoDiff(t *testing.T) {
+	root, dir := testRoot(t)
+	content := []byte("first\nsecond\nthird\n")
+	localPath := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(localPath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Compare(root, localPath, "/remote/file.txt", stubRemoteClient{
+		statInfo: stubFileInfo{name: "file.txt", size: int64(len(content)), modTime: time.Now().Add(time.Hour)},
+		readData: content,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.HasDiff() || result.Binary || len(result.Lines) != 0 {
+		t.Fatalf("equal text: HasDiff = %v, Binary = %v, %d lines", result.HasDiff(), result.Binary, len(result.Lines))
+	}
+}

@@ -156,6 +156,11 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 		return result, nil
 	}
 
+	// Equal content with different modification times is the common case after
+	// a deployment. It needs no line diff, whose result would report no change.
+	if bytes.Equal(localData, remoteData) {
+		return result, nil
+	}
 	result.Lines = lineDiff(string(localData), string(remoteData))
 	return result, nil
 }

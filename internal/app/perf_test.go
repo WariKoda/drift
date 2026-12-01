@@ -152,9 +152,8 @@ func TestLoadSFTPRequestBudget(t *testing.T) {
 		// One per file from diff.Compare; the listings already carried the data.
 		"STAT": files,
 		"OPEN": files,
-		// io.ReadAll grows its buffer from 512 bytes, one request per step:
-		// ten or eleven for 10 KiB, depending on the Go version.
-		"READ": 12 * files,
+		// The read that returns the file and the read that reports its end.
+		"READ": 2 * files,
 	} {
 		if got[name] > limit {
 			t.Errorf("%s: %d requests, budget %d", name, got[name], limit)
@@ -163,35 +162,44 @@ func TestLoadSFTPRequestBudget(t *testing.T) {
 }
 
 // BenchmarkLoad measures a full comparison of an unchanged project, the work
-// drift repeats after every sync. Latency is one round trip per request and
-// answer. Run it with -benchtime=1x; the slow cases take many seconds each.
+// drift repeats after every sync: many small files, where round trips decide,
+// and one large file, where throughput does. Latency is one round trip per
+// request and answer. Run it with -benchtime=1x; the slow cases take many
+// seconds each.
 //
 //	go test ./internal/app -run '^$' -bench BenchmarkLoad -benchtime=1x
 func BenchmarkLoad(b *testing.B) {
-	tree := perfTree{dirs: 40, filesPerDir: 10, fileSize: 8 * 1024}
-	for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
-		b.Run(fmt.Sprintf("sftp/rtt=%s", latency), func(b *testing.B) {
-			server, local, trust := perfSFTP(b, tree)
-			server.SetLatency(latency)
-			b.ResetTimer()
-			for b.Loop() {
-				if sessions := perfLoad(b, server.Host(), local, trust); sessions != 0 {
-					b.Fatalf("identical trees produced %d sessions", sessions)
+	for _, shape := range []struct {
+		name string
+		tree perfTree
+	}{
+		{"small=400x8KiB", perfTree{dirs: 40, filesPerDir: 10, fileSize: 8 * 1024}},
+		{"large=1x16MiB", perfTree{dirs: 1, filesPerDir: 1, fileSize: 16 << 20}},
+	} {
+		for _, latency := range []time.Duration{0, 20 * time.Millisecond} {
+			b.Run(fmt.Sprintf("sftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
+				server, local, trust := perfSFTP(b, shape.tree)
+				server.SetLatency(latency)
+				b.ResetTimer()
+				for b.Loop() {
+					if sessions := perfLoad(b, server.Host(), local, trust); sessions != 0 {
+						b.Fatalf("identical trees produced %d sessions", sessions)
+					}
 				}
-			}
-			b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
-		})
-		b.Run(fmt.Sprintf("ftp/rtt=%s", latency), func(b *testing.B) {
-			server, local := perfFTP(b, tree)
-			server.SetLatency(latency)
-			b.ResetTimer()
-			for b.Loop() {
-				if sessions := perfLoad(b, server.Host(b), local, nil); sessions != 0 {
-					b.Fatalf("identical trees produced %d sessions", sessions)
+				b.ReportMetric(float64(sumRequests(server.Requests()))/float64(b.N), "requests/op")
+			})
+			b.Run(fmt.Sprintf("ftp/%s/rtt=%s", shape.name, latency), func(b *testing.B) {
+				server, local := perfFTP(b, shape.tree)
+				server.SetLatency(latency)
+				b.ResetTimer()
+				for b.Loop() {
+					if sessions := perfLoad(b, server.Host(b), local, nil); sessions != 0 {
+						b.Fatalf("identical trees produced %d sessions", sessions)
+					}
 				}
-			}
-			b.ReportMetric(float64(server.AcceptedSessions())/float64(b.N), "logins/op")
-			b.ReportMetric(float64(server.CommandCount("LIST")+server.CommandCount("RETR"))/float64(b.N), "transfers/op")
-		})
+				b.ReportMetric(float64(server.AcceptedSessions())/float64(b.N), "logins/op")
+				b.ReportMetric(float64(server.CommandCount("LIST")+server.CommandCount("RETR"))/float64(b.N), "transfers/op")
+			})
+		}
 	}
 }

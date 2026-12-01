@@ -203,3 +203,108 @@ func BenchmarkLoad(b *testing.B) {
 		}
 	}
 }
+
+// countGitCalls puts a wrapper in front of git that records every invocation
+// and returns a function reporting how many of them ran subcommand.
+func countGitCalls(t *testing.T) func(subcommand string) int {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "calls")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'" + log + "'\nexec '" + git + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func(subcommand string) int {
+		data, err := os.ReadFile(log)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(" "+line+" ", " "+subcommand+" ") {
+				count++
+			}
+		}
+		return count
+	}
+}
+
+// The local walk used to start one Git process per directory. It classifies
+// the directories of a level together, so the count follows the depth of the
+// tree, not its width.
+func TestLoadClassifiesDirectoriesPerLevel(t *testing.T) {
+	root := t.TempDir()
+	for dir := range 30 {
+		for _, relative := range []string{"a.txt", "nested/b.txt", "nested/deep/c.txt"} {
+			writeScopeFile(t, filepath.Join(root, fmt.Sprintf("d%02d", dir), relative), "content")
+		}
+	}
+	writeScopeFile(t, filepath.Join(root, ".gitignore"), "d07/\n")
+	if output, err := exec.Command("git", "init", "--quiet", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, output)
+	}
+	gitCalls := countGitCalls(t)
+
+	server := ftptest.Start(t, 1<<20)
+	tracker := progress.NewTracker("Connecting…")
+	loaded, err := Load(tracker.Context(), LoadRequest{
+		Host:        server.Host(t),
+		Config:      &config.MergedConfig{ProjectRoot: root},
+		Local:       perfSelection(root),
+		IdleTimeout: time.Minute,
+	}, tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = loaded.Conn.Close()
+		_ = loaded.Root.Close()
+	})
+	// 29 directories with three files each; d07 is ignored, .gitignore is not.
+	if loaded.Scope.Pairs != 29*3+1 || loaded.Scope.IgnoredDirsSkipped != 1 {
+		t.Fatalf("scope = %+v", loaded.Scope)
+	}
+	// The selected root, three levels of directories and all files together.
+	calls := gitCalls("check-ignore")
+	t.Logf("git check-ignore ran %d times", calls)
+	if calls > 5 {
+		t.Errorf("git check-ignore ran %d times for 90 directories on three levels, budget 5", calls)
+	}
+}
+
+// A marked remote file is looked at once to tell a file from a directory and
+// once by the comparison. A third request used to repeat the first.
+func TestLoadStatsMarkedRemoteFileTwice(t *testing.T) {
+	tree := perfTree{dirs: 1, filesPerDir: 3, fileSize: 1024}
+	server, local, trust := perfSFTP(t, tree)
+	host := server.Host()
+	marked := fs.NewSelectionState()
+	tree.each(func(relative, _ string) { marked.Marked[host.RootPath+"/"+relative] = struct{}{} })
+
+	tracker := progress.NewTracker("Connecting…")
+	loaded, err := Load(tracker.Context(), LoadRequest{
+		Host:        host,
+		Config:      &config.MergedConfig{ProjectRoot: local},
+		Remote:      marked,
+		Trust:       trust,
+		IdleTimeout: time.Minute,
+	}, tracker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = loaded.Conn.Close()
+		_ = loaded.Root.Close()
+	})
+	if loaded.Scope.Pairs != tree.files() {
+		t.Fatalf("scope = %+v", loaded.Scope)
+	}
+	if stats := server.Requests()["STAT"]; stats > 2*tree.files() {
+		t.Errorf("%d STAT requests for %d marked files, budget %d", stats, tree.files(), 2*tree.files())
+	}
+}

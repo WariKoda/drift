@@ -139,12 +139,21 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 			explicitFiles[localPath] = struct{}{}
 		}
 	}
+	// Each remote Stat waits one round trip. The answers are kept for the
+	// expansion of the remote selection below.
+	type remoteStat struct {
+		info os.FileInfo
+		err  error
+	}
+	remoteStats := map[string]remoteStat{}
 	for _, remotePath := range sortedMarkedPaths(remoteSel) {
 		localPath, mapErr := mapper.RemoteToLocal(remotePath)
 		if mapErr != nil {
 			continue
 		}
-		if info, statErr := conn.Stat(remotePath); statErr == nil && !info.IsDir() {
+		info, statErr := conn.Stat(remotePath)
+		remoteStats[remotePath] = remoteStat{info: info, err: statErr}
+		if statErr == nil && !info.IsDir() {
 			explicitFiles[localPath] = struct{}{}
 		}
 	}
@@ -301,7 +310,7 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 			continue
 		}
 
-		info, statErr := conn.Stat(remotePath)
+		info, statErr := remoteStats[remotePath].info, remoteStats[remotePath].err
 		if statErr != nil {
 			addError(localPath, remotePath, statErr)
 			continue

@@ -34,19 +34,22 @@ type Client struct {
 	// opMu protects the library connection and lastActivity. lifeMu never
 	// waits for opMu, so shutdown can interrupt a blocked command or stream.
 	lastActivity time.Time
-	lifeMu       sync.Mutex
-	closed       bool
-	err          error
-	done         chan struct{}
-	monitorDone  chan struct{}
-	opReleased   chan struct{}
-	lifeCtx      context.Context
-	cancel       context.CancelFunc
-	transports   map[*trackedConn]struct{}
-	children     map[*Client]struct{}
-	control      net.Conn
-	closeOnce    sync.Once
-	dialWG       sync.WaitGroup
+	// dirs holds the directories this connection has created or uploaded
+	// into. Without it every upload sends one MKD per path component.
+	dirs        map[string]struct{}
+	lifeMu      sync.Mutex
+	closed      bool
+	err         error
+	done        chan struct{}
+	monitorDone chan struct{}
+	opReleased  chan struct{}
+	lifeCtx     context.Context
+	cancel      context.CancelFunc
+	transports  map[*trackedConn]struct{}
+	children    map[*Client]struct{}
+	control     net.Conn
+	closeOnce   sync.Once
+	dialWG      sync.WaitGroup
 }
 
 // Connect dials an FTP server and logs in.
@@ -341,8 +344,10 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 	}
 	defer func() { c.endOperation(err) }()
 
-	if err := c.ensureDir(path.Dir(remotePath)); err != nil {
-		return err
+	dir := path.Dir(remotePath)
+	_, known := c.dirs[dir]
+	if !known {
+		c.ensureDir(dir)
 	}
 
 	stageBase, err := fs.StagingName(path.Base(remotePath))
@@ -358,7 +363,17 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 	}()
 
 	source := &countingReader{Reader: src}
-	if err := c.conn.Stor(stagePath, source); err != nil {
+	err = c.conn.Stor(stagePath, source)
+	var refused *textproto.Error
+	if err != nil && known && source.read == 0 && errors.As(err, &refused) {
+		// The server answered and refused before it took any content: the
+		// directory may have been removed after this connection saw it.
+		// Forget every directory, since an ancestor may be gone as well.
+		c.dirs = nil
+		c.ensureDir(dir)
+		err = c.conn.Stor(stagePath, source)
+	}
+	if err != nil {
 		return fmt.Errorf("stor staged file for %s: %w", remotePath, err)
 	}
 	if err := c.checkStored(stagePath, source.read); err != nil {
@@ -368,6 +383,14 @@ func (c *Client) Upload(remotePath string, src io.Reader) (err error) {
 		return fmt.Errorf("replace remote %s: %w", remotePath, err)
 	}
 	committed = true
+	// The upload proves that dir and everything above it exist. MKD alone
+	// cannot: it fails for an existing directory and for a forbidden one.
+	for current := dir; ; current = path.Dir(current) {
+		c.rememberDir(current)
+		if parent := path.Dir(current); parent == current {
+			break
+		}
+	}
 	return nil
 }
 
@@ -395,7 +418,7 @@ func (c *Client) checkStored(stagePath string, sent int64) error {
 	return nil
 }
 
-// countingReader counts what an upload has taken from its source.
+// countingReader tells whether a failed STOR had already taken content.
 type countingReader struct {
 	io.Reader
 	read int64
@@ -405,6 +428,14 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.read += int64(n)
 	return n, err
+}
+
+// rememberDir requires opMu.
+func (c *Client) rememberDir(dir string) {
+	if c.dirs == nil {
+		c.dirs = map[string]struct{}{}
+	}
+	c.dirs[dir] = struct{}{}
 }
 
 const maxWalkWorkers = 4
@@ -659,11 +690,13 @@ func (c *Client) DeleteFile(remotePath string) (err error) {
 	return c.conn.Delete(remotePath)
 }
 
-// ensureDir creates all path components that do not yet exist.
-func (c *Client) ensureDir(dir string) error {
+// ensureDir creates the path components this connection does not know yet. It
+// requires opMu. A failed MKD is not an error here: the directory may exist
+// already, and a missing one makes the upload itself fail.
+func (c *Client) ensureDir(dir string) {
 	dir = strings.TrimSuffix(dir, "/")
 	if dir == "" || dir == "." {
-		return nil
+		return
 	}
 	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
 	current := ""
@@ -679,9 +712,13 @@ func (c *Client) ensureDir(dir string) error {
 		} else {
 			current = current + "/" + part
 		}
-		_ = c.conn.MakeDir(current) // also fails for existing directories
+		if _, known := c.dirs[current]; known {
+			continue
+		}
+		if err := c.conn.MakeDir(current); err == nil {
+			c.rememberDir(current)
+		}
 	}
-	return nil
 }
 
 // lockedReadCloser keeps the FTP control connection reserved for the complete

@@ -67,8 +67,19 @@ func TestKeepAliveSchedulesFromLastOperation(t *testing.T) {
 	}
 }
 
+// wideListings describes a root with four directories and one file below the
+// first. A walk logs in further connections only for a level with several
+// directories, so the default single-file root would never need one.
+func wideListings() map[string]string {
+	return map[string]string{
+		"/": "type=dir;modify=20240102030405; d0\r\ntype=dir;modify=20240102030405; d1\r\n" +
+			"type=dir;modify=20240102030405; d2\r\ntype=dir;modify=20240102030405; d3\r\n",
+		"/d0": "type=file;size=7;modify=20240102030405; file\r\n",
+	}
+}
+
 func TestWalkFilesKeepsWorkingWhenOptionalConnectionIsRefused(t *testing.T) {
-	s := startKeepAliveServer(t, keepAliveServerOptions{})
+	s := startKeepAliveServer(t, keepAliveServerOptions{listings: wideListings()})
 	c := s.connect(t, 0, testProbeTimeout)
 	// The established control connection remains usable. Only additional
 	// worker connections are refused; data listeners are separate sockets.
@@ -76,13 +87,13 @@ func TestWalkFilesKeepsWorkingWhenOptionalConnectionIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	var files []string
-	if err := c.WalkFiles("/", func(path string) error {
+	if err := walkFiles(c, "/", func(path string) error {
 		files = append(files, path)
 		return nil
 	}); err != nil {
 		t.Fatalf("optional worker failure broke the walk: %v", err)
 	}
-	if len(files) != 1 || files[0] != "/file" {
+	if len(files) != 1 || files[0] != "/d0/file" {
 		t.Fatalf("files = %v", files)
 	}
 }
@@ -339,10 +350,15 @@ func TestCloseAbortsBlockedDataRead(t *testing.T) {
 }
 
 func TestWalkClientsUseKeepAliveAndCloseWithParent(t *testing.T) {
-	s := startKeepAliveServer(t, keepAliveServerOptions{block: "MLSD", release: make(chan struct{})})
+	s := startKeepAliveServer(t, keepAliveServerOptions{
+		block: "MLSD", blockArgument: "/d0", release: make(chan struct{}), listings: wideListings(),
+	})
 	c := s.connect(t, testIdleInterval, testProbeTimeout)
 	result := make(chan error, 1)
-	go func() { result <- c.WalkFiles("/", func(string) error { return nil }) }()
+	go func() { result <- walkFiles(c, "/", func(string) error { return nil }) }()
+	// The root is listed alone. The second level starts only after the
+	// further connections are logged in.
+	s.waitCommand(t, "MLSD")
 	s.waitCommand(t, "MLSD")
 	c.lifeMu.Lock()
 	children := make([]*Client, 0, len(c.children))
@@ -370,7 +386,7 @@ func TestWalkClientsUseKeepAliveAndCloseWithParent(t *testing.T) {
 }
 
 func TestWalkFilesReportsIdleWorkerProbeFailure(t *testing.T) {
-	s := startKeepAliveServer(t, keepAliveServerOptions{noop: "500 NOOP refused"})
+	s := startKeepAliveServer(t, keepAliveServerOptions{noop: "500 NOOP refused", listings: wideListings()})
 	// Disable only the parent's monitor. Direct worker Connect calls resolve
 	// the host's one-second interval through the public configuration API.
 	c := s.connect(t, 0, testProbeTimeout)
@@ -382,7 +398,7 @@ func TestWalkFilesReportsIdleWorkerProbeFailure(t *testing.T) {
 	defer releaseOnce.Do(func() { close(release) })
 	result := make(chan error, 1)
 	go func() {
-		result <- c.WalkFiles("/", func(string) error {
+		result <- walkFiles(c, "/", func(string) error {
 			close(callbackEntered)
 			<-release
 			return nil
@@ -422,7 +438,7 @@ func TestWalkFilesReportsIdleWorkerProbeFailure(t *testing.T) {
 func TestWalkFilesReportsWorkerListingFailure(t *testing.T) {
 	s := startKeepAliveServer(t, keepAliveServerOptions{listError: true})
 	c := s.connect(t, testIdleInterval, testProbeTimeout)
-	if err := c.WalkFiles("/", func(string) error { return nil }); err == nil {
+	if err := walkFiles(c, "/", func(string) error { return nil }); err == nil {
 		t.Fatal("walker swallowed LIST failure")
 	}
 	c.lifeMu.Lock()
@@ -434,11 +450,11 @@ func TestWalkFilesReportsWorkerListingFailure(t *testing.T) {
 }
 
 func TestCloseJoinsPendingWalkerLogin(t *testing.T) {
-	s := startKeepAliveServer(t, keepAliveServerOptions{blockWorkerLogin: true, release: make(chan struct{})})
+	s := startKeepAliveServer(t, keepAliveServerOptions{blockWorkerLogin: true, release: make(chan struct{}), listings: wideListings()})
 	c := s.connect(t, 0, testProbeTimeout)
 	s.waitCommand(t, "TYPE") // drain the parent's login commands
 	result := make(chan error, 1)
-	go func() { result <- c.WalkFiles("/", func(string) error { return nil }) }()
+	go func() { result <- walkFiles(c, "/", func(string) error { return nil }) }()
 	s.waitCommand(t, "USER")
 	closeFTPClient(t, c)
 	if err := waitFTPResult(t, result); err == nil {
@@ -507,6 +523,7 @@ type keepAliveServerOptions struct {
 	secure           bool
 	noop             string
 	block            string
+	blockArgument    string // with block: only this argument blocks
 	release          <-chan struct{}
 	beforeData       <-chan struct{}
 	beforeFinal      <-chan struct{}
@@ -704,7 +721,7 @@ func (s *keepAliveServer) serve(raw net.Conn) {
 		}
 		command, argument, _ := strings.Cut(strings.TrimSpace(line), " ")
 		s.commands <- ftpCommand{name: command, secure: secure}
-		blocked := command == s.options.block
+		blocked := command == s.options.block && (s.options.blockArgument == "" || argument == s.options.blockArgument)
 		if command == "USER" && s.options.blockWorkerLogin && s.logins.Add(1) > 1 {
 			blocked = true
 		}

@@ -373,8 +373,7 @@ type Client interface {
     Open(path string) (io.ReadCloser, error)
     ReadFile(path string) ([]byte, error)
     Upload(remotePath string, src io.Reader) error
-    WalkFiles(root string, fn func(string) error) error
-    WalkFilesWithActivity(root string, fn func(string) error, activity func() error) error
+    Walk(root string, visit func(level []fs.Listing) (next []string, err error), activity func() error) error
     DeleteFile(path string) error
     Done() <-chan struct{}
     Err() error

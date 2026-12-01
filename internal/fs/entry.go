@@ -49,6 +49,19 @@ type FileEntry struct {
 	Parent   *FileEntry
 }
 
+// Listing is one directory of a remote walk.
+type Listing struct {
+	Dir     string
+	Entries []*FileEntry
+	// Exact reports that size and modification time of every entry are what
+	// a Stat of it would return, so the entry can stand in for that Stat.
+	// An FTP LIST without MLSD gives times to the minute in server time.
+	Exact bool
+	// Complete reports that Entries names everything in Dir, so a name that
+	// is absent proves a missing file. FTP servers may hide dot files.
+	Complete bool
+}
+
 // SelectionState tracks which entries are marked by the user.
 type SelectionState struct {
 	Marked map[string]struct{} // keyed by FileEntry.Path

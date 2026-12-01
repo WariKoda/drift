@@ -146,6 +146,10 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 		err  error
 	}
 	remoteStats := map[string]remoteStat{}
+	scan := &remoteScan{
+		ctx: ctx, conn: conn, mapper: mapper, classifier: classifier, includeIgnored: options.IncludeIgnored,
+		known: map[string]os.FileInfo{}, listed: map[string]map[string]struct{}{},
+	}
 	for _, remotePath := range sortedMarkedPaths(remoteSel) {
 		localPath, mapErr := mapper.RemoteToLocal(remotePath)
 		if mapErr != nil {
@@ -155,6 +159,7 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 		remoteStats[remotePath] = remoteStat{info: info, err: statErr}
 		if statErr == nil && !info.IsDir() {
 			explicitFiles[localPath] = struct{}{}
+			scan.known[remotePath] = info
 		}
 	}
 
@@ -176,6 +181,8 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 			scope.IgnoredFilesSkipped++
 		}
 	}
+
+	scan.skipped = func(localPath string, class fs.PathClass) { countSkipped(localPath, class, true) }
 
 	// Candidate pairs are classified together after both walks. This keeps
 	// remote-only paths on the same batched Git invocation as local paths.
@@ -281,7 +288,7 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 			continue
 		}
 		walkedRoots = append(walkedRoots, walk.local)
-		if walkErr := conn.WalkFiles(walk.remote, func(remotePath string) error {
+		if walkErr := scan.walk(walk.remote, func(remotePath string) error {
 			localFilePath, revErr := mapper.RemoteToLocal(remotePath)
 			if revErr != nil {
 				return nil
@@ -331,7 +338,7 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 		}
 
 		seenRemote := map[string]struct{}{}
-		if walkErr := conn.WalkFiles(remotePath, func(p string) error {
+		if walkErr := scan.walk(remotePath, func(p string) error {
 			seenRemote[p] = struct{}{}
 			localFilePath, revErr := mapper.RemoteToLocal(p)
 			if revErr != nil {
@@ -397,7 +404,9 @@ func Load(parent context.Context, req LoadRequest, prog *progress.Tracker) (Load
 		if class.Ignored && explicit && !options.IncludeIgnored {
 			scope.ExplicitIgnoredIncluded++
 		}
-		items = append(items, diffLoadItem{LocalPath: pair.local, RemotePath: pair.remote, Compare: true})
+		item := diffLoadItem{LocalPath: pair.local, RemotePath: pair.remote, Compare: true}
+		item.Remote, item.RemoteMissing = scan.hint(pair.remote)
+		items = append(items, item)
 	}
 
 	sessions, securityErr := loadDiffItems(ctx, root, host, conn, items, prog, trust, required)

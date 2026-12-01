@@ -50,7 +50,7 @@ func TestPathsWithLineBreaksNeverReachTheServer(t *testing.T) {
 				"ReadFile":   func() error { _, err := client.ReadFile(tc.path); return err },
 				"Upload":     func() error { return client.Upload(tc.path, strings.NewReader("data")) },
 				"DeleteFile": func() error { return client.DeleteFile(tc.path) },
-				"WalkFiles":  func() error { return client.WalkFiles(tc.path, func(string) error { return nil }) },
+				"WalkFiles":  func() error { return walkFiles(client, tc.path, func(string) error { return nil }) },
 			}
 			for name, run := range operations {
 				err := run()

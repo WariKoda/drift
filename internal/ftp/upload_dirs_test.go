@@ -11,9 +11,11 @@ import (
 	"github.com/WariKoda/drift/internal/tlstrust"
 )
 
-func connectUploadServer(t *testing.T) (*Client, *ftptest.Server) {
+// connectTestServer starts a server that admits maxSessions logins and
+// connects to it.
+func connectTestServer(t *testing.T, maxSessions int) (*Client, *ftptest.Server) {
 	t.Helper()
-	server := ftptest.Start(t, 1)
+	server := ftptest.Start(t, maxSessions)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client, err := Connect(ctx, server.Host(t), tlstrust.NewPolicy(nil))
@@ -27,7 +29,7 @@ func connectUploadServer(t *testing.T) (*Client, *ftptest.Server) {
 // Every upload used to send one MKD per path component. A connection now
 // creates each directory once and reuses what an upload has proven to exist.
 func TestUploadCreatesEachDirectoryOnce(t *testing.T) {
-	client, server := connectUploadServer(t)
+	client, server := connectTestServer(t, 1)
 	for _, target := range []string{"/site/app/src/a.txt", "/site/app/src/b.txt", "/site/app/src/c.txt"} {
 		if err := client.Upload(target, strings.NewReader("content")); err != nil {
 			t.Fatalf("upload %s: %v", target, err)
@@ -55,7 +57,7 @@ func TestUploadCreatesEachDirectoryOnce(t *testing.T) {
 // refuses the staged upload before it takes any content, and the upload
 // creates the directories again instead of failing.
 func TestUploadRecreatesDirectoryAfterRefusal(t *testing.T) {
-	client, server := connectUploadServer(t)
+	client, server := connectTestServer(t, 1)
 	if err := client.Upload("/site/app/a.txt", strings.NewReader("first")); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,7 @@ func TestUploadRecreatesDirectoryAfterRefusal(t *testing.T) {
 // A refusal for a directory the connection never confirmed stays a failure:
 // the directories were just created, so trying again would change nothing.
 func TestUploadRefusalWithoutKnownDirectoryFails(t *testing.T) {
-	client, server := connectUploadServer(t)
+	client, server := connectTestServer(t, 1)
 	server.SetDenyCommand(func(command, _ string) bool { return command == "STOR" })
 
 	if err := client.Upload("/site/app/a.txt", strings.NewReader("content")); err == nil {

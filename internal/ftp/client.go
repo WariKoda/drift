@@ -247,7 +247,30 @@ func (c *Client) classifyMissing(remotePath string, cause error) error {
 
 // ReadDir reads one remote directory level.
 // Directories are returned before files; both groups sorted alphabetically.
-func (c *Client) ReadDir(remotePath string) (entries []*fs.FileEntry, err error) {
+func (c *Client) ReadDir(remotePath string) ([]*fs.FileEntry, error) {
+	entries, err := c.listDir(remotePath, true)
+	if err != nil {
+		return nil, err
+	}
+	var dirs, files []*fs.FileEntry
+	for _, entry := range entries {
+		if entry.Kind == fs.EntryDir {
+			dirs = append(dirs, entry)
+		} else {
+			files = append(files, entry)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+	return append(dirs, files...), nil
+}
+
+// listDir lists one directory in the order the server sent it. classify asks
+// whether a refused listing means that the directory is missing; that costs a
+// listing of its parent, so a walk asks only for its root.
+func (c *Client) listDir(remotePath string, classify bool) (entries []*fs.FileEntry, err error) {
+	// remotePath may hold a name from a server listing, where a lone carriage
+	// return survives the line-based parser.
 	if err = checkPath(remotePath); err != nil {
 		return nil, err
 	}
@@ -258,10 +281,11 @@ func (c *Client) ReadDir(remotePath string) (entries []*fs.FileEntry, err error)
 
 	items, err := c.conn.List(remotePath)
 	if err != nil {
-		return nil, c.classifyMissing(remotePath, err)
+		if classify {
+			err = c.classifyMissing(remotePath, err)
+		}
+		return nil, err
 	}
-
-	var dirs, files []*fs.FileEntry
 	for _, item := range items {
 		if item.Name == "." || item.Name == ".." {
 			continue
@@ -279,24 +303,16 @@ func (c *Client) ReadDir(remotePath string) (entries []*fs.FileEntry, err error)
 			kind = fs.EntrySymlink
 			mode = os.ModeSymlink | 0o777
 		}
-		entry := &fs.FileEntry{
+		entries = append(entries, &fs.FileEntry{
 			Name:    item.Name,
 			Path:    path.Join(remotePath, item.Name),
 			Kind:    kind,
 			Size:    int64(item.Size),
 			ModTime: item.Time,
 			Mode:    mode,
-		}
-		if kind == fs.EntryDir {
-			dirs = append(dirs, entry)
-		} else {
-			files = append(files, entry)
-		}
+		})
 	}
-
-	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
-	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	return append(dirs, files...), nil
+	return entries, nil
 }
 
 // Open opens a remote file for streaming reads.
@@ -440,23 +456,18 @@ func (c *Client) rememberDir(dir string) {
 
 const maxWalkWorkers = 4
 
-// WalkFiles calls fn for every regular file under remoteRoot, recursively.
-func (c *Client) WalkFiles(remoteRoot string, fn func(string) error) error {
-	return c.WalkFilesWithActivity(remoteRoot, fn, nil)
-}
-
-// WalkFilesWithActivity reports completed listings, even for empty directories.
-func (c *Client) WalkFilesWithActivity(remoteRoot string, fn func(string) error, activity func() error) error {
-	if err := checkPath(remoteRoot); err != nil {
+// Walk lists root and the directories below it level by level; see
+// remote.Client. Every connection lists one directory at a time, so Walk logs
+// in further connections once a level holds more directories than it has
+// connections, and closes them again when it returns. A refused login lowers
+// the parallelism; a certificate or connection failure ends the walk.
+func (c *Client) Walk(root string, visit func([]fs.Listing) ([]string, error), activity func() error) (err error) {
+	if err := checkPath(root); err != nil {
 		return err
 	}
 	if err := c.connectionError(); err != nil {
 		return err
 	}
-	return c.parallelWalkFiles(remoteRoot, fn, activity)
-}
-
-func (c *Client) parallelWalkFiles(remoteRoot string, fn func(string) error, activity func() error) (err error) {
 	workers := []*Client{c}
 	defer func() {
 		for _, worker := range workers[1:] {
@@ -471,211 +482,153 @@ func (c *Client) parallelWalkFiles(remoteRoot string, fn func(string) error, act
 			c.lifeMu.Unlock()
 		}
 	}()
-	for len(workers) < maxWalkWorkers {
-		// Close also joins worker setups that have not yet produced a
-		// client to attach. Cancellation alone would only stop them later.
-		c.lifeMu.Lock()
-		if c.closed {
-			c.lifeMu.Unlock()
-			return c.connectionError()
-		}
-		c.dialWG.Add(1)
-		c.lifeMu.Unlock()
-		ctx, cancel := context.WithTimeout(c.lifeCtx, 30*time.Second)
-		worker, err := Connect(ctx, c.Host, c.policy)
-		cancel()
-		if err != nil {
-			c.dialWG.Done()
-			var verificationErr *tlstrust.VerificationError
-			if errors.As(err, &verificationErr) {
-				return fmt.Errorf("connect FTP walk worker: %w", err)
-			}
-			if terminalErr := c.connectionError(); terminalErr != nil {
-				return terminalErr
-			}
-			log.Debug("FTP walk using fewer connections", "host", c.Host.Name, "workers", len(workers), "err", err)
-			break
-		}
-		// Attach under the lifecycle lock so Close cannot miss a worker
-		// which finishes connecting concurrently with shutdown.
-		c.lifeMu.Lock()
-		closed := c.closed
-		if !closed {
-			c.children[worker] = struct{}{}
-		}
-		c.lifeMu.Unlock()
-		if closed {
-			_ = worker.Close()
-			c.dialWG.Done()
-			return c.connectionError()
-		}
-		workers = append(workers, worker)
-		c.dialWG.Done()
-		if activity != nil {
-			if err := activity(); err != nil {
+	// MLSD carries what MLST reports for a single path. A plain LIST does not.
+	exact := c.conn.IsTimePreciseInList()
+	refused := false
+	for level, first := []string{root}, true; len(level) > 0; first = false {
+		for !refused && len(workers) < min(maxWalkWorkers, len(level)) {
+			worker, err := c.connectWalkWorker(len(workers))
+			if err != nil {
 				return err
 			}
-		}
-	}
-
-	var mu sync.Mutex
-	var firstErr error
-
-	// handleFile holds mu for the whole fn call: fn writes shared maps/slices
-	// in the caller (app.Load), so the lock serializes those writes.
-	handleFile := func(p string) {
-		mu.Lock()
-		defer mu.Unlock()
-		if firstErr != nil {
-			return
-		}
-		if activity != nil {
-			if err := activity(); err != nil {
-				firstErr = err
-				return
+			if worker == nil {
+				refused = true
+				break
+			}
+			workers = append(workers, worker)
+			if activity != nil {
+				if err := activity(); err != nil {
+					return err
+				}
 			}
 		}
-		if err := fn(p); err != nil {
-			firstErr = err
+		listings, err := listLevel(workers, level, first, exact, activity)
+		if err == nil {
+			for _, worker := range workers {
+				if err = worker.connectionError(); err != nil {
+					break
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		next, err := visit(listings)
+		if err != nil {
+			return err
+		}
+		level = level[:0]
+		for _, dir := range next {
+			if !fs.ShouldSkipDir(path.Base(dir)) {
+				level = append(level, dir)
+			}
 		}
 	}
-	// recordErr surfaces the first directory-listing failure. Without it a
-	// transient LIST error — common on FTPS data connections — would silently
-	// drop an entire subtree from the walk, so those files would never sync.
-	recordErr := func(err error) {
+	return nil
+}
+
+// connectWalkWorker logs in a further connection and attaches it to c, so that
+// closing c closes it too. It returns nil without an error when the server
+// refuses the login, which only lowers the parallelism of the walk.
+func (c *Client) connectWalkWorker(connected int) (*Client, error) {
+	// Close also joins worker setups that have not yet produced a client to
+	// attach. Cancellation alone would only stop them later.
+	c.lifeMu.Lock()
+	if c.closed {
+		c.lifeMu.Unlock()
+		return nil, c.connectionError()
+	}
+	c.dialWG.Add(1)
+	c.lifeMu.Unlock()
+	defer c.dialWG.Done()
+
+	ctx, cancel := context.WithTimeout(c.lifeCtx, 30*time.Second)
+	worker, err := Connect(ctx, c.Host, c.policy)
+	cancel()
+	if err != nil {
+		var verificationErr *tlstrust.VerificationError
+		if errors.As(err, &verificationErr) {
+			return nil, fmt.Errorf("connect FTP walk worker: %w", err)
+		}
+		if terminalErr := c.connectionError(); terminalErr != nil {
+			return nil, terminalErr
+		}
+		log.Debug("FTP walk using fewer connections", "host", c.Host.Name, "workers", connected, "err", err)
+		return nil, nil
+	}
+	// Attach under the lifecycle lock so Close cannot miss a worker which
+	// finishes connecting concurrently with shutdown.
+	c.lifeMu.Lock()
+	closed := c.closed
+	if !closed {
+		c.children[worker] = struct{}{}
+	}
+	c.lifeMu.Unlock()
+	if closed {
+		_ = worker.Close()
+		return nil, c.connectionError()
+	}
+	return worker, nil
+}
+
+// listLevel lists every directory in dirs, one at a time per connection, and
+// keeps their order. A listing error on any directory is returned rather than
+// skipped: a transient LIST error — common on FTPS data connections — would
+// otherwise silently drop an entire subtree, so those files would never sync.
+func listLevel(workers []*Client, dirs []string, root, exact bool, activity func() error) ([]fs.Listing, error) {
+	listings := make([]fs.Listing, len(dirs))
+	var mu sync.Mutex
+	var firstErr error
+	fail := func(err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
-	shouldStop := func() bool {
+	failed := func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return firstErr != nil
 	}
-
-	listers := make([]func(string) []string, 0, len(workers))
-	for _, worker := range workers {
-		listers = append(listers, func(dir string) []string {
-			if activity != nil {
-				if err := activity(); err != nil {
-					recordErr(err)
-					return nil
-				}
-			}
-			dirs := worker.walkDirLevel(dir, dir == remoteRoot, handleFile, recordErr)
-			if activity != nil {
-				recordErr(activity())
-			}
-			return dirs
-		})
-	}
-	walkQueue(remoteRoot, listers, shouldStop)
-	for _, worker := range workers {
-		if err := worker.connectionError(); err != nil {
-			recordErr(err)
-		}
-	}
-	return firstErr
-}
-
-// walkQueue walks root breadth-first over len(listers) concurrent listers, one
-// per connection. A lister reports the files it finds itself and returns the
-// subdirectories it found; walkQueue schedules those.
-//
-// The pending directories live in this function, not in a channel the listers
-// write to. That is the whole point: share one bounded channel between readers
-// and writers and a wide enough tree fills the buffer, every lister blocks on
-// its own send, and nobody is left to drain it. Here only walkQueue appends to
-// the queue, so fan-out costs memory instead of the entire walk.
-//
-// walkQueue returns once every directory has been listed, or once stop reports
-// that the caller has given up.
-func walkQueue(root string, listers []func(string) []string, stop func() bool) {
-	work := make(chan string)
-	found := make(chan []string)
-
-	var listerWG sync.WaitGroup
-	for _, list := range listers {
-		listerWG.Add(1)
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for _, worker := range workers[:min(len(workers), len(dirs))] {
+		wg.Add(1)
 		go func() {
-			defer listerWG.Done()
-			for dir := range work {
-				found <- list(dir)
+			defer wg.Done()
+			for i := range jobs {
+				if failed() {
+					continue
+				}
+				if activity != nil {
+					if err := activity(); err != nil {
+						fail(err)
+						continue
+					}
+				}
+				// Only the root can be missing as a whole; every other
+				// directory comes from a listing made moments ago.
+				entries, err := worker.listDir(dirs[i], root)
+				if err != nil {
+					fail(fmt.Errorf("list %s: %w", dirs[i], err))
+					continue
+				}
+				listings[i] = fs.Listing{Dir: dirs[i], Entries: entries, Exact: exact}
+				if activity != nil {
+					if err := activity(); err != nil {
+						fail(err)
+					}
+				}
 			}
 		}()
 	}
-
-	queue := []string{root}
-	next := 0    // index of the directory handed out next
-	listing := 0 // directories currently in the hands of a lister
-	for listing > 0 || (next < len(queue) && !stop()) {
-		var out chan string
-		var dir string
-		if next < len(queue) && !stop() {
-			dir, out = queue[next], work
-		}
-		// Offering work and collecting results in one select keeps this loop
-		// ready to drain found even while every lister is busy.
-		select {
-		case out <- dir:
-			next++
-			listing++
-		case subdirs := <-found:
-			listing--
-			queue = append(queue, subdirs...)
-		}
+	for i := range dirs {
+		jobs <- i
 	}
-
-	// Reaching here means listing == 0, so no lister is stuck mid-send.
-	close(work)
-	listerWG.Wait()
-}
-
-// walkDirLevel lists one directory: files go to handleFile, subdirectories are
-// returned for the caller to schedule.
-func (c *Client) walkDirLevel(dir string, classifyRoot bool, handleFile func(string), recordErr func(error)) []string {
-	// dir may hold a name from a server listing, where a lone carriage return
-	// survives the line-based parser.
-	if err := checkPath(dir); err != nil {
-		recordErr(err)
-		return nil
-	}
-	if err := c.beginOperation(); err != nil {
-		recordErr(err)
-		return nil
-	}
-	entries, err := c.conn.List(dir)
-	if err != nil && classifyRoot {
-		err = c.classifyMissing(dir, err)
-	}
-	c.endOperation(err)
-	if err != nil {
-		recordErr(fmt.Errorf("list %s: %w", dir, err))
-		return nil
-	}
-	var subdirs []string
-	for _, e := range entries {
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		if err := fs.CheckEntryName(e.Name); err != nil {
-			recordErr(fmt.Errorf("list %s: %w", dir, err))
-			return nil
-		}
-		p := strings.TrimSuffix(dir, "/") + "/" + e.Name
-		switch e.Type {
-		case ftplib.EntryTypeFolder:
-			if fs.ShouldSkipDir(e.Name) {
-				continue
-			}
-			subdirs = append(subdirs, p)
-		case ftplib.EntryTypeFile:
-			handleFile(p)
-		}
-	}
-	return subdirs
+	close(jobs)
+	wg.Wait()
+	return listings, firstErr
 }
 
 // DeleteFile removes a file on the remote host.

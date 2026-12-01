@@ -102,7 +102,8 @@ config.Mapping       // {Local, Remote} path pair — local relative to project 
 tlstrust.Manager     // session + persistent FTPS certificate trust, plus the session's SSH host keys; owned by tui.App
 ssh.HostKeyChallenge // {Address, Key} of an SSH host that known_hosts does not list
 fs.Root              // project-confined local Open, Stat, ReadFile, Remove, WriteAtomic
-remote.Client        // Stat, ReadDir, Open, ReadFile, Upload, WalkFiles, WalkFilesWithActivity, DeleteFile, Done, Err, Close
+remote.Client        // Stat, ReadDir, Open, ReadFile, Upload, Walk, DeleteFile, Done, Err, Close
+fs.Listing           // one directory of a remote walk: entries plus whether they can replace a Stat (Exact) and prove absence (Complete)
 diff.Session         // {LocalPath, RemotePath, Result *DiffResult, Err, Loaded}
 diff.DiffResult      // comparison output; HasDiff() reports whether files differ
 app.LoadRequest      // host, selections, scope options, optional connection and trust for app.Load
@@ -131,6 +132,8 @@ diffview.SyncDir     // DirNone / DirUpload / DirDownload / DirDeleteLocal / Dir
 `internal/fs/local.go` `WalkFiles` skips `.git`, `.svn`, `.hg`, `node_modules`, `.idea`, `.vscode`. Add entries to `skipDirs` for new exclusions — do not add flags or callbacks. The names match without regard to case, because `.GIT` opens `.git` on a case-insensitive filesystem; compare excluded names through `fs.ShouldSkipDir`, never with `==`.
 
 Gitignore classification goes through `fs.Classifier`, which batches paths through `git check-ignore`. Pass every path you have at once: the local walk classifies the directories of a level together, because a call per directory starts a Git process each. The project directory is untrusted input for Git: every call goes through `classifierGitCommand`, which disables `core.fsmonitor` and bare-repository discovery. Do not start Git in the project any other way. Hidden state affects browser visibility only. Gitignored paths are excluded symmetrically from recursive comparisons unless the user includes ignored paths for that operation; directly selected ignored files are exceptions. Hard exclusions can never be overridden. Staging files from interrupted transfers (`fs.StagingName`, recognized by `fs.IsStagingName`) are hard exclusions too; every upload and download names its staging file through `fs.StagingName`. Remote paths must be mapped locally before classification so ignored remote-only files cannot become deletion candidates.
+
+`remote.Client.Walk` lists a remote tree level by level and lets its caller choose the directories of the next level. `app.Load` classifies those directories by their local paths, all of a level in one batch, and does not list an excluded or ignored one: Git cannot re-include anything below an ignored directory. Both clients refuse hard-excluded directories on their own. The listings also answer the comparison's remote `Stat`: an entry of an `Exact` listing replaces it, and a name absent from a `Complete` listing proves a missing file. SFTP listings are both. FTP listings are `Exact` only with MLSD and never `Complete`, because a server may hide dot files; without the hint `diff.Compare` asks the server as before.
 
 ## Configuration & state
 

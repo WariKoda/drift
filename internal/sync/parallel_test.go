@@ -16,6 +16,7 @@ import (
 	"github.com/WariKoda/drift/internal/progress"
 	"github.com/WariKoda/drift/internal/remote"
 	"github.com/WariKoda/drift/internal/sshtest"
+	"github.com/WariKoda/drift/internal/tlstrust"
 )
 
 // observedClient passes every call to a real connection and records how the
@@ -260,5 +261,60 @@ func TestRunTransfersOverTheFTPPool(t *testing.T) {
 	}
 	if logins := server.AcceptedSessions(); logins < 2 || logins > conn.MaxParallel() {
 		t.Fatalf("server saw %d logins, want several and no more than %d", logins, conn.MaxParallel())
+	}
+}
+
+// untrustedAt wraps a real connection and returns a TLS certificate
+// verification failure on the failAt-th upload, leaving the control connection
+// error nil (as happens when a data channel presents an unexpected certificate).
+type untrustedAt struct {
+	*observedClient
+	failAt int
+}
+
+func (u *untrustedAt) MaxParallel() int { return 1 }
+
+func (u *untrustedAt) Upload(remotePath string, src io.Reader) error {
+	u.mu.Lock()
+	n := len(u.order) + 1
+	u.mu.Unlock()
+	if n == u.failAt {
+		u.mu.Lock()
+		u.order = append(u.order, remotePath)
+		u.mu.Unlock()
+		return &tlstrust.VerificationError{
+			Challenge: tlstrust.Challenge{
+				Endpoint: tlstrust.Endpoint{Protocol: "ftps", Hostname: "127.0.0.1", Port: 21},
+				Problems: []tlstrust.Problem{tlstrust.ProblemCertificateChange},
+			},
+		}
+	}
+	return u.observedClient.Upload(remotePath, src)
+}
+
+// After a certificate verification error no further item may start, even when
+// the control connection itself has not reported a terminal loss.
+func TestRunStartsNothingAfterCertificateFailure(t *testing.T) {
+	observed, remoteDir := sftpRun(t)
+	conn := &untrustedAt{observedClient: observed, failAt: 2}
+	root, items := perfUploads(t, remoteDir, 6, 64)
+
+	result := Run(context.Background(), conn, root, items, nil)
+
+	if result.Err != nil {
+		t.Fatalf("result.Err = %v, want nil (failure is per-item)", result.Err)
+	}
+	if !slices.Equal(result.Completed, []int{0}) {
+		t.Fatalf("completed = %v, want [0]", result.Completed)
+	}
+	if len(result.Failures) != 1 || result.Failures[0].Path != items[1].LocalPath {
+		t.Fatalf("failures = %+v, want only item 1", result.Failures)
+	}
+	var verificationErr *tlstrust.VerificationError
+	if !errors.As(result.Failures[0].Err, &verificationErr) {
+		t.Fatalf("failure error = %v, want *tlstrust.VerificationError", result.Failures[0].Err)
+	}
+	if len(observed.order) != 2 {
+		t.Fatalf("%d uploads started, want 2 (no item may start after certificate failure)", len(observed.order))
 	}
 }

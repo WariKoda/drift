@@ -41,6 +41,7 @@ type classKey struct {
 type Classifier struct {
 	projectRoot string
 	repoRoot    string
+	repoPrefix  string
 
 	mu    sync.Mutex
 	cache map[classKey]PathClass
@@ -69,7 +70,26 @@ func NewClassifier(ctx context.Context, projectRoot string) (*Classifier, error)
 	cmd := classifierGitCommand(ctx, "-C", root, "rev-parse", "--show-toplevel")
 	output, revErr := cmd.Output()
 	if revErr == nil {
-		classifier.repoRoot = filepath.Clean(strings.TrimSpace(string(output)))
+		repoRoot := filepath.Clean(strings.TrimSpace(string(output)))
+		// Git returns the real path of the worktree even when projectRoot is
+		// reached through a symlink (e.g. ~/code -> /mnt/data/code or macOS
+		// /var -> /private/var). Resolve both roots before deriving the
+		// project's prefix within the repository so logical candidate paths
+		// under projectRoot still map cleanly into the worktree.
+		resolvedRoot := root
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			resolvedRoot = filepath.Clean(resolved)
+		}
+		resolvedRepo := repoRoot
+		if resolved, err := filepath.EvalSymlinks(repoRoot); err == nil {
+			resolvedRepo = filepath.Clean(resolved)
+		}
+		prefix, ok := relativeWithin(resolvedRepo, resolvedRoot)
+		if !ok {
+			return nil, fmt.Errorf("project %q is outside Git worktree %q", root, repoRoot)
+		}
+		classifier.repoRoot = resolvedRepo
+		classifier.repoPrefix = prefix
 	} else if ctx.Err() != nil {
 		return nil, ctx.Err()
 	} else if !isNotRepository(revErr) {
@@ -130,18 +150,14 @@ func (c *Classifier) ClassifyBatch(ctx context.Context, candidates []ClassifyCan
 			results[i] = cached
 			continue
 		}
-		class, err := lexicalClass(c.projectRoot, ClassifyCandidate{Path: abs, IsDir: candidate.IsDir})
+		class, projectRel, err := lexicalClass(c.projectRoot, ClassifyCandidate{Path: abs, IsDir: candidate.IsDir})
 		if err != nil {
 			return nil, err
 		}
 		results[i] = class
-		matchRoot := c.repoRoot
-		if matchRoot == "" {
-			matchRoot = c.projectRoot
-		}
-		relative, ok := relativeWithin(matchRoot, abs)
-		if !ok {
-			return nil, fmt.Errorf("path %q is outside Git worktree %q", abs, matchRoot)
+		relative := projectRel
+		if c.repoRoot != "" {
+			relative = filepath.Join(c.repoPrefix, projectRel)
 		}
 		query := filepath.ToSlash(relative)
 		if candidate.IsDir && !strings.HasSuffix(query, "/") {
@@ -246,14 +262,14 @@ func (c *Classifier) CachedClassify(localPath string, isDir bool) (PathClass, bo
 	return class, ok
 }
 
-func lexicalClass(projectRoot string, candidate ClassifyCandidate) (PathClass, error) {
+func lexicalClass(projectRoot string, candidate ClassifyCandidate) (PathClass, string, error) {
 	abs, err := filepath.Abs(candidate.Path)
 	if err != nil {
-		return PathClass{}, err
+		return PathClass{}, "", err
 	}
 	projectRel, ok := relativeWithin(projectRoot, abs)
 	if !ok {
-		return PathClass{}, fmt.Errorf("path %q is outside project %q", abs, projectRoot)
+		return PathClass{}, "", fmt.Errorf("path %q is outside project %q", abs, projectRoot)
 	}
 	parts := splitPath(projectRel)
 	class := PathClass{Hidden: hasHiddenPart(parts)}
@@ -264,14 +280,14 @@ func lexicalClass(projectRoot string, candidate ClassifyCandidate) (PathClass, e
 		if ShouldSkipDir(part) && (terminalDirectory || ancestorDirectory || metadataFile) {
 			class.HardExcluded = true
 			class.Reason = part
-			return class, nil
+			return class, projectRel, nil
 		}
 	}
 	if len(parts) > 0 && !candidate.IsDir && IsStagingName(parts[len(parts)-1]) {
 		class.HardExcluded = true
 		class.Reason = "drift staging file"
 	}
-	return class, nil
+	return class, projectRel, nil
 }
 
 func relativeWithin(root, candidate string) (string, bool) {

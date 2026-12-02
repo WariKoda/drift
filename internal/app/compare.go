@@ -134,7 +134,7 @@ func forEachCompare(ctx context.Context, host config.Host, conn remote.Client, j
 	return context.Cause(ctx)
 }
 
-func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, base *baseline) ([]diff.Session, error) {
+func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn remote.Client, items []diffLoadItem, prog *progress.Tracker, base *baseline, verify bool) ([]diff.Session, error) {
 	results := make([]*diff.Session, len(items))
 	var jobs []int
 	for i, item := range items {
@@ -181,10 +181,10 @@ func loadDiffItems(ctx context.Context, root *fs.Root, host config.Host, conn re
 				return
 			}
 		}
-		result, diffErr := diff.CompareWithActivity(root, item.LocalPath, item.RemotePath, client, activity)
+		result, diffErr := diff.CompareWithActivity(root, item.LocalPath, item.RemotePath, client, activity, verify)
 		if diffErr != nil {
 			log.Error("diff compare failed", "local", item.LocalPath, "remote", item.RemotePath, "err", diffErr)
-		} else if result != nil {
+		} else if result != nil && (result.HasDiff() || result.ContentRead) {
 			base.record(!result.HasDiff(), item.LocalPath, item.RemotePath, localInfo, remoteInfo)
 		}
 		if diffErr == nil && result != nil && !result.HasDiff() {

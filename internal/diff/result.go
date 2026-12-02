@@ -42,6 +42,9 @@ type DiffResult struct {
 	LocalImage  *imagefile.Info
 	RemoteImage *imagefile.Info
 	ContentDiff bool // content differs but has no renderable line diff
+	// ContentRead reports whether both sides were read to verify equality or
+	// compute the diff. Fast-path metadata matches leave this false.
+	ContentRead bool
 	SizeLocal   int64
 	SizeRemote  int64
 	ModLocal    time.Time

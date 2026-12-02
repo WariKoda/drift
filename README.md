@@ -160,7 +160,7 @@ Quit drift in every terminal, then update the way you installed it:
 | `go install` | `go install github.com/WariKoda/drift@latest` |
 | Checkout | `git pull && make install` |
 
-`drift version` shows the installed version.
+`drift version` shows the installed version, as do `drift --version` and `drift -v`.
 
 To keep a copy of your configuration before updating:
 

@@ -15,12 +15,16 @@ var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Print drift version",
 	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Printf("drift %s\n", resolvedVersion())
+		fmt.Fprintf(cmd.OutOrStdout(), "drift %s\n", resolvedVersion())
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(versionCmd)
+	// A root command with a version makes Cobra add --version and -v. The
+	// template gives them the line the version command prints.
+	rootCmd.Version = resolvedVersion()
+	rootCmd.SetVersionTemplate("drift {{.Version}}\n")
 }
 
 func resolvedVersion() string {

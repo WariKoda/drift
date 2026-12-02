@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `drift --version` and `drift -v` print the installed version, like `drift version`.
+
 ## [0.4.0] - 2026-12-01
 
 Comparing and syncing wait far less on a slow connection: drift sends fewer requests,

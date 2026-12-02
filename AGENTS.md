@@ -39,7 +39,7 @@ Shared TUI helper packages under `internal/tui/`:
 
 The dashboard draws the logo from `internal/logo` (SVG and PNG assets live in `.github/assets/logo/`). Selecting a project on the dashboard or in the project switcher (`P`) re-roots the app via `App.openProject` (`config.Load(path, slug)` + `browser.New(path)`). `P` opens the switcher as a modal and leaves the browser session intact until a different project is chosen.
 
-CLI entry points live in `cmd/`: default `drift` (`--dashboard`, `--no-dashboard`, `--log`, `--debug`), `dash`, `open <name-or-slug>`, `projects` (`list`, `add`, `edit`, `remove`, `archive`), `image-test [image]`, and `version`.
+CLI entry points live in `cmd/`: default `drift` (`--dashboard`, `--no-dashboard`, `--log`, `--debug`, `--version`), `dash`, `open <name-or-slug>`, `projects` (`list`, `add`, `edit`, `remove`, `archive`), `image-test [image]`, and `version`.
 
 ### Application boundaries
 

@@ -24,7 +24,7 @@ drift projects edit kunde-a --name "KUNDE A GmbH" --path ~/work/kunde-a
 drift projects archive kunde-a
 drift projects remove kunde-a
 
-# Show version
+# Show version (also: drift --version, drift -v)
 drift version
 ```
 

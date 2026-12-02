@@ -2,6 +2,8 @@ package ftp
 
 import (
 	"context"
+	"errors"
+	"net/textproto"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,5 +91,35 @@ func TestUploadRefusalWithoutKnownDirectoryFails(t *testing.T) {
 	}
 	if got := server.CommandCount("STOR"); got != 1 {
 		t.Fatalf("server received %d STOR commands, want 1", got)
+	}
+}
+
+// 421 means the server is closing the connection, not refusing a missing
+// directory: upload must not retry MKD/STOR and must preserve the 421 error.
+func TestUploadDoesNotRetryAfter421(t *testing.T) {
+	client, server := connectTestServer(t, 1)
+	if err := client.Upload("/site/app/a.txt", strings.NewReader("first")); err != nil {
+		t.Fatal(err)
+	}
+	created := server.CommandCount("MKD")
+	storesBefore := server.CommandCount("STOR")
+
+	server.SetCloseCommand(func(command, _ string) bool { return command == "STOR" })
+	err := client.Upload("/site/app/b.txt", strings.NewReader("second"))
+	if err == nil {
+		t.Fatal("upload succeeded although the server replied 421")
+	}
+	var reply *textproto.Error
+	if !errors.As(err, &reply) || reply.Code != 421 {
+		t.Fatalf("upload error = %v, want FTP 421", err)
+	}
+	if got := server.CommandCount("MKD"); got != created {
+		t.Fatalf("MKD commands = %d, want no retry after 421 (was %d)", got, created)
+	}
+	if got := server.CommandCount("STOR"); got != storesBefore+1 {
+		t.Fatalf("STOR commands = %d, want %d (no retry after 421)", got, storesBefore+1)
+	}
+	if client.Err() == nil {
+		t.Fatal("client did not record connection loss after 421")
 	}
 }

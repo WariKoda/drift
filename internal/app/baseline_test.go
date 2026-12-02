@@ -159,6 +159,50 @@ func TestVerificationFindsWhatSizeAndTimeHide(t *testing.T) {
 	}
 }
 
+// A pair whose local and remote modification times match hits the diff engine's
+// metadata fast path without reading content. Verification (R) must still read
+// both sides to find hidden content changes, and fast-path pairs that were never
+// read must not be written into the baseline cache.
+func TestVerificationReadsPairsWithMatchingModTimeAndFastPathSkipsBaseline(t *testing.T) {
+	files := map[string]string{"a.txt": "alpha\n", "src/b.txt": "bravo\n"}
+	local, remote, server, trust := scanProject(t, files, files)
+	sameTime := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	// Hide a same-size content difference behind identical timestamps on a.txt.
+	writeScopeFile(t, filepath.Join(remote, "a.txt"), "ALPHA\n")
+	for _, dir := range []string{local, remote} {
+		for relative := range files {
+			if err := os.Chtimes(filepath.Join(dir, filepath.FromSlash(relative)), sameTime, sameTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p := baselineProject{local: local, remote: remote, cache: t.TempDir(), server: server, trust: trust}
+
+	// Regular comparison uses the fast path without opening files and records
+	// nothing in the baseline because neither file was read.
+	fast, opened := p.load(t, p.cache, false)
+	if len(fast.Sessions) != 0 || opened != 0 {
+		t.Fatalf("fast path: %d sessions, %d files opened; want 0 and 0", len(fast.Sessions), opened)
+	}
+	if base := openBaseline(p.cache, p.local, p.server.Host()); len(base.entries) != 0 {
+		t.Fatalf("baseline recorded %d unread fast-path entries: %v", len(base.entries), base.entries)
+	}
+
+	// Verify reads every file even with identical mtimes — with or without cache.
+	verifiedNoCache, opened := p.load(t, "", true)
+	if len(verifiedNoCache.Sessions) != 1 || opened != 2 {
+		t.Fatalf("verify without cache: %d sessions, %d files opened; want 1 and 2", len(verifiedNoCache.Sessions), opened)
+	}
+	verified, opened := p.load(t, p.cache, true)
+	if len(verified.Sessions) != 1 || opened != 2 || verified.Scope.Remembered != 0 {
+		t.Fatalf("verify with cache: %d sessions, %d files opened, scope %+v; want 1, 2, 0", len(verified.Sessions), opened, verified.Scope)
+	}
+	// b.txt was read and found equal, so it is now recorded; a.txt differed.
+	if base := openBaseline(p.cache, p.local, p.server.Host()); len(base.entries) != 1 {
+		t.Fatalf("after verification baseline holds %d entries, want only b.txt: %v", len(base.entries), base.entries)
+	}
+}
+
 func TestBaselineFileIsPrivateAndSurvivesDamage(t *testing.T) {
 	p := newBaselineProject(t)
 	p.load(t, p.cache, false)

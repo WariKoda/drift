@@ -123,20 +123,26 @@ func (s *Session) prepare(ctx context.Context, conn remote.Client) error {
 		if err := os.MkdirAll(resolvedBase, 0o700); err != nil {
 			return err
 		}
-		s.cacheRoot, err = os.OpenRoot(resolvedBase)
+		cacheRoot, err := os.OpenRoot(resolvedBase)
 		if err != nil {
 			return err
 		}
 		name := "session-" + rand.Text()
-		if err := s.cacheRoot.Mkdir(name, 0o700); err != nil {
+		if err := cacheRoot.Mkdir(name, 0o700); err != nil {
+			_ = cacheRoot.Close()
 			return err
 		}
-		s.dir = filepath.Join(resolvedBase, name)
-		s.root, err = fs.OpenRoot(s.dir)
+		dir := filepath.Join(resolvedBase, name)
+		root, err := fs.OpenRoot(dir)
 		if err != nil {
+			_ = cacheRoot.RemoveAll(name)
+			_ = cacheRoot.Close()
 			return err
 		}
-		s.file = filepath.Join(s.dir, path.Base(s.request.RemotePath))
+		s.cacheRoot = cacheRoot
+		s.dir = dir
+		s.root = root
+		s.file = filepath.Join(dir, path.Base(s.request.RemotePath))
 	}
 	return s.download(ctx, conn, info.Size())
 }

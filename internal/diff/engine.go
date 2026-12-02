@@ -29,13 +29,14 @@ type RemoteClient interface {
 // symlinked component points elsewhere — fails instead of pulling in a file
 // from outside the project.
 func Compare(root *fs.Root, localPath, remotePath string, client RemoteClient) (*DiffResult, error) {
-	return CompareWithActivity(root, localPath, remotePath, client, nil)
+	return CompareWithActivity(root, localPath, remotePath, client, nil, false)
 }
 
 // CompareWithActivity reports local read progress, including bytes hashed from
 // large files. Remote activity is observed by the supplied client's reader.
 // activity may be nil; otherwise it must be safe for concurrent comparisons.
-func CompareWithActivity(root *fs.Root, localPath, remotePath string, client RemoteClient, activity func() error) (*DiffResult, error) {
+// When verify is true, both sides are read even if size and modification time match.
+func CompareWithActivity(root *fs.Root, localPath, remotePath string, client RemoteClient, activity func() error, verify bool) (*DiffResult, error) {
 	result := &DiffResult{
 		LocalPath:  localPath,
 		RemotePath: remotePath,
@@ -118,7 +119,7 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 		return result, nil
 	}
 
-	if result.SizeLocal == result.SizeRemote && !result.ModLocal.IsZero() && result.ModLocal.Equal(result.ModRemote) {
+	if !verify && result.SizeLocal == result.SizeRemote && !result.ModLocal.IsZero() && result.ModLocal.Equal(result.ModRemote) {
 		return result, nil
 	}
 
@@ -133,6 +134,7 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 		if err != nil {
 			return result, err
 		}
+		result.ContentRead = true
 		result.ContentDiff = !equal
 		return result, nil
 	}
@@ -148,6 +150,7 @@ func CompareWithActivity(root *fs.Root, localPath, remotePath string, client Rem
 	if err != nil {
 		return result, err
 	}
+	result.ContentRead = true
 
 	result.LocalImage, result.RemoteImage = probeImage(localData), probeImage(remoteData)
 	if result.LocalImage != nil || result.RemoteImage != nil || isBinary(localData) || isBinary(remoteData) {

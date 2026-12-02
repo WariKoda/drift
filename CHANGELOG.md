@@ -8,6 +8,12 @@ All notable changes to this project will be documented in this file.
 
 - `drift --version` and `drift -v` print the installed version, like `drift version`.
 
+### Fixed
+
+- Comparing and remote editing now work when a project path goes through a symlink (such as `~/code -> /mnt/...` or macOS `/var -> /private/var`), where Git reports the resolved repository root.
+- Pressing `R` (verify) in the diff view now reads every file pair even when local and remote sizes and modification times match, and unread metadata fast-path matches are no longer written to the baseline cache.
+- FTP uploads no longer retry directory creation after a `421` connection-closing reply, and failed remote-editor session setup cleans up its cache handle and temporary session directory.
+
 ## [0.4.0] - 2026-12-01
 
 Comparing and syncing wait far less on a slow connection: drift sends fewer requests,

@@ -191,6 +191,86 @@ func TestClassifierRejectsPathsOutsideProject(t *testing.T) {
 	}
 }
 
+func TestClassifierSupportsSymlinkedProjectRoot(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	linkDir := filepath.Join(base, "link")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	t.Run("git repository root", func(t *testing.T) {
+		realProj := filepath.Join(realDir, "proj")
+		writeClassifierFile(t, filepath.Join(realProj, ".gitignore"), "*.log\ncache/\n")
+		writeClassifierFile(t, filepath.Join(realProj, "app.go"), "package main\n")
+		runGit(t, realProj, "init", "--quiet")
+
+		linkProj := filepath.Join(linkDir, "proj")
+		classifier, err := NewClassifier(t.Context(), linkProj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidates := []ClassifyCandidate{
+			{Path: filepath.Join(linkProj, "app.go")},
+			{Path: filepath.Join(linkProj, "debug.log")},
+			{Path: filepath.Join(linkProj, "cache"), IsDir: true},
+			{Path: filepath.Join(linkProj, "remote-only.log")},
+		}
+		classes, err := classifier.ClassifyBatch(t.Context(), candidates)
+		if err != nil {
+			t.Fatalf("ClassifyBatch on symlinked repo failed: %v", err)
+		}
+		wantIgnored := []bool{false, true, true, true}
+		for i, want := range wantIgnored {
+			if classes[i].Ignored != want {
+				t.Errorf("candidate %q ignored = %t, want %t (%+v)", candidates[i].Path, classes[i].Ignored, want, classes[i])
+			}
+		}
+	})
+
+	t.Run("subdirectory of git repository", func(t *testing.T) {
+		realRepo := filepath.Join(realDir, "monorepo")
+		writeClassifierFile(t, filepath.Join(realRepo, ".gitignore"), "apps/web/dist/\n*.tmp\n")
+		writeClassifierFile(t, filepath.Join(realRepo, "apps", "web", "index.html"), "ok\n")
+		runGit(t, realRepo, "init", "--quiet")
+
+		linkSub := filepath.Join(linkDir, "monorepo", "apps", "web")
+		classifier, err := NewClassifier(t.Context(), linkSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := classifyTest(t, classifier, filepath.Join(linkSub, "index.html"), false); got.Ignored {
+			t.Fatalf("index.html ignored: %+v", got)
+		}
+		if got := classifyTest(t, classifier, filepath.Join(linkSub, "dist", "bundle.js"), false); !got.Ignored {
+			t.Fatalf("apps/web/dist/bundle.js not ignored: %+v", got)
+		}
+		if got := classifyTest(t, classifier, filepath.Join(linkSub, "scratch.tmp"), false); !got.Ignored {
+			t.Fatalf("scratch.tmp not ignored: %+v", got)
+		}
+	})
+
+	t.Run("non-repository directory", func(t *testing.T) {
+		realPlain := filepath.Join(realDir, "plain")
+		writeClassifierFile(t, filepath.Join(realPlain, ".gitignore"), "*.bak\n")
+
+		linkPlain := filepath.Join(linkDir, "plain")
+		classifier, err := NewClassifier(t.Context(), linkPlain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := classifyTest(t, classifier, filepath.Join(linkPlain, "old.bak"), false); !got.Ignored {
+			t.Fatalf("old.bak not ignored: %+v", got)
+		}
+		if got := classifyTest(t, classifier, filepath.Join(linkPlain, "keep.txt"), false); got.Ignored {
+			t.Fatalf("keep.txt ignored: %+v", got)
+		}
+	})
+}
+
 func classifyTest(t *testing.T, classifier *Classifier, path string, isDir bool) PathClass {
 	t.Helper()
 	classes, err := classifier.ClassifyBatch(t.Context(), []ClassifyCandidate{{Path: path, IsDir: isDir}})

@@ -418,9 +418,10 @@ func (c *Client) upload(remotePath string, src io.Reader) error {
 	source := &countingReader{Reader: src}
 	err = c.conn.Stor(stagePath, source)
 	var refused *textproto.Error
-	if err != nil && known && source.read == 0 && errors.As(err, &refused) {
+	if err != nil && known && source.read == 0 && errors.As(err, &refused) && refused.Code != 421 {
 		// The server answered and refused before it took any content: the
 		// directory may have been removed after this connection saw it.
+		// 421 is a connection loss (handled by endOperation), not a refusal.
 		// Forget every directory, since an ancestor may be gone as well.
 		c.pool().forgetDirs()
 		c.ensureDir(dir)

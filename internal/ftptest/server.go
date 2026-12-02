@@ -44,6 +44,7 @@ type Server struct {
 	rejected     int
 	commands     []string
 	dropCommand  func(command, argument string) bool
+	closeCommand func(command, argument string) bool
 	denyCommand  func(command, argument string) bool
 	sendData     func(net.Conn, string) error
 	storeData    func(string) string
@@ -122,6 +123,14 @@ func (s *Server) SetDropCommand(fn func(command, argument string) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dropCommand = fn
+}
+
+// SetCloseCommand installs a filter; returning true answers the command with
+// 421 and closes the control connection, emulating a server shutting down.
+func (s *Server) SetCloseCommand(fn func(command, argument string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeCommand = fn
 }
 
 // SetDenyCommand installs a filter; returning true answers the command with a
@@ -392,9 +401,14 @@ func (s *Server) serve(conn net.Conn) {
 		s.mu.Lock()
 		s.commands = append(s.commands, command)
 		drop := s.dropCommand
+		closeCmd := s.closeCommand
 		deny := s.denyCommand
 		s.mu.Unlock()
 		if drop != nil && drop(command, argument) {
+			return
+		}
+		if closeCmd != nil && closeCmd(command, path.Clean(argument)) {
+			_ = reply("421 service closing control connection")
 			return
 		}
 		if deny != nil && deny(command, path.Clean(argument)) {

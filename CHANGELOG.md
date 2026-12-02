@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
 ### Added
 
 - `drift --version` and `drift -v` print the installed version, like `drift version`.
